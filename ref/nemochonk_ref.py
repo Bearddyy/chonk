@@ -472,6 +472,7 @@ def main():
     ap.add_argument("--weights", required=True)
     ap.add_argument("--tokens")
     ap.add_argument("--chat")
+    ap.add_argument("--chat-file")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--mode", default="mistral", choices=["mistral", "hi"])
     ap.add_argument("--gen", type=int, default=0)
@@ -482,6 +483,8 @@ def main():
     if args.threads:
         torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
+    if args.chat_file:
+        args.chat = open(args.chat_file).read()
     if args.tokens:
         tokens = [int(x) for x in args.tokens.split(",")]
     else:

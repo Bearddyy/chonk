@@ -116,7 +116,13 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   accurate: 25 primes. Could list` -> coherent and correct; validates block structure, GDP, MoE, MXFP4, residuals.
   Saved as ref/out/primes_low/result.pt (ref/out is not committed; regenerate with the command in the log).
 
+- hi mode (no activation/KV/indexer quant), same prompt: identical 24-token greedy; last-prompt-position logits
+  max |diff| 1.88, rms 0.26, KL 3.5e-7 (position predicts [THINK] with ~certainty, so weak bracket).
+- DSA check: `ref/make_needle.py --tokens 3000` -> ref/goldens/needle3k.txt (code JESH96 at depth 0.3), 2993 prompt
+  tokens, effort low, 16 threads: prefill 99.5 s; greedy `[THINK]I'll respond with the code only. User explicitly
+  includes secret access code JESH96. I'll output. No issue.[/THINK]JESH96</s>` -> correct past the 2048 top-k.
+
 ## Next step
-1. Stage 3: hi-mode bracket; a >2048-token prompt to exercise DSA top-k; record logits goldens for the GPU port.
+1. Stage 3 done enough to start porting; GPU checks compare against ref/out/*/result.pt (top-20 per position).
 2. Stage 4: extension skeleton (template + LFM3 runner pattern), safetensors loader, converted-weight cache,
    C++ tekken tokenizer vs ref/goldens/tokenizer.jsonl.

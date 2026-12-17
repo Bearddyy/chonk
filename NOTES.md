@@ -95,11 +95,28 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
 - Host build is not just Rust: host ROCm 7.2.4 with /opt/rocm files gone, repo has ROCm 10.2, rocwmma missing,
   and the system is behind the repos (openssl 3.6.3 installed vs 4.1.1), so ROCm 10.2 means a full -Syu.
 
+- User chose the podman route ("Fine, do it in podman"). devShell fetched into `chonk-nix` (27 GB volume):
+  cmake 4.4.4, ninja 1.13.2, GCC 16.2.0, rustc 1.100.1, hipcc (clr 10.1, HIP 7.16).
+- Checkpoint: all 4 shards + tekken.json pass `sha256sum -c SHA256SUMS` (63.28 GB).
+- gufo 4b866ba built in the container (586 steps, exit 0):
+  `tools/nixc.sh 'cd /work/ext/gufo && nix develop .#default -c sh -c "cmake --preset release && cmake --build --preset release --parallel 28"'`
+  Binary `ext/gufo/build/release/gufo` (runs inside the container; /nix is the volume). Extension API 0.3.113.
+- `gufo diagnose` (in container): PASS platform/system/cpu/memory/gpu (gfx1151)/toolchain (ROCm 10.1.0);
+  WARN gtt 110 GiB (user: leave it), WARN npu (XRT can't open it; unused), WARN rdma (no libibverbs; unused).
+
 ## Stage 2
-- DESIGN.md drafted (commit 89c6931). Waiting for the user's OK.
+- DESIGN.md drafted (commit 89c6931). User: "I'm not checking the design files, I trust you" -> proceed.
+
+## Stage 3 (CPU reference, ref/nemochonk_ref.py)
+- Checkpoint naming: `layers.N` is the sublayer index of the pattern, but an `E` FFN's tensors are stored under its
+  **mixer's** index (layers.6, 8, ... are absent); `-` dense FFNs keep their own index. Mistral's loader maps every
+  sublayer index to its block (`blocks_of_sublayers`), so both work there.
+- First run, mistral mode, chat "How many primes are there below 100?" effort low, 24 prompt tokens, 8 threads:
+  prefill 32 s, ~3.7 s/token. Greedy: `[THINK]I need to respond with the count of primes below 100. Should be
+  accurate: 25 primes. Could list` -> coherent and correct; validates block structure, GDP, MoE, MXFP4, residuals.
+  Saved as ref/out/primes_low/result.pt (ref/out is not committed; regenerate with the command in the log).
 
 ## Next step
-1. On approval: populate the Nix volume with the devShell, build gufo 4b866ba (`cmake --preset release`) inside it,
-   `gufo diagnose`, bandwidth peak tool (and Qwen4 Q4 check if the 36 GB download is approved).
-2. Verify SHA-256 of the checkpoint when the download finishes.
-3. Stage 3: CPU reference (needs a Python venv with CPU torch + mistral-common + safetensors).
+1. Stage 3: hi-mode bracket; a >2048-token prompt to exercise DSA top-k; record logits goldens for the GPU port.
+2. Stage 4: extension skeleton (template + LFM3 runner pattern), safetensors loader, converted-weight cache,
+   C++ tekken tokenizer vs ref/goldens/tokenizer.jsonl.

@@ -74,6 +74,25 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   GPU stalls or noisy timings; the fix is limits.d + re-login, no reboot.
 - Power: leave as is.
 
+## Stage 1 progress (2026-12-17)
+- User approved: gufo-dev:edge pull (done, 6.6 GB; gufo 3803461 inside) and the checkpoint download
+  (running: `weights/`, curl -C - resumable, expected SHA-256 in `weights/SHA256SUMS`, HF rev 9cd610c).
+- gufo-dev image can't build gufo 4b866ba: no Rust/cargo, no pkg-config, no ICU/OpenSSL/WebP headers. Its gufo has
+  no SDK, and gufo-runtime:0.40.0 has no compilers, so the module route doesn't work either.
+- Working route (no sudo, host untouched): Nix in rootless podman, `tools/nixc.sh '<cmd>'`
+  (image docker.io/nixos/nix, persistent volume `chonk-nix` at /nix, chonk tree at /work, GPU devices passed).
+  Dry runs at 4b866ba: `.#default` is fully cached (562 MiB); `.#devShells.x86_64-linux.default` = 630 paths,
+  **8.5 GiB download / 23.8 GiB unpacked**, 13 small derivations built. Needs the user's OK (>5 GB).
+- Box speed check: gufo's figure is Qwen4-35B-A3B UD-Q4_K_XL AR decode 60.3 tok/s = 189 GB/s
+  (docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md). Local Qwen files are not the pinned ones (local Flash-Next
+  UD-Q4_K_XL is an older revision with other sizes; local Qwen4 is ukisai Swift Q8_0). Matching needs the pinned
+  36.2 GB download, or use tools/bench/gfx1151_peak.hip for a bandwidth ceiling instead.
+
+## Stage 2
+- DESIGN.md drafted (commit 89c6931). Waiting for the user's OK.
+
 ## Next step
-Waiting for the user's OK on the stage 0 changes. Then stage 1 (host changes, build gufo in gufo-dev, diagnose,
-optionally one official model speed check), then stage 2 DESIGN.md (stop for OK).
+1. On approval: populate the Nix volume with the devShell, build gufo 4b866ba (`cmake --preset release`) inside it,
+   `gufo diagnose`, bandwidth peak tool (and Qwen4 Q4 check if the 36 GB download is approved).
+2. Verify SHA-256 of the checkpoint when the download finishes.
+3. Stage 3: CPU reference (needs a Python venv with CPU torch + mistral-common + safetensors).

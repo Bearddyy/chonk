@@ -1,0 +1,19 @@
+device: AMD Radeon 8060S Graphics  arch=gfx1151  HIP multiprocessors=20  clock=2.90 GHz
+
+-- sustained compute issue rates --
+  WMMA int8                     57.19 TOPS  [checksums verified]
+  WMMA bf16                     54.56 TFLOPS  [checksums verified]
+  WMMA fp16                     54.22 TFLOPS  [checksums verified]
+  VALU fp32 fma                 22.05 TFLOPS  [checksums verified]
+
+-- two dependent INT8 WMMA updates plus cvt/mul/fma triples --
+  0 fp32 triples                56.82 TOPS  [checksums verified]
+  2 fp32 triples                52.92 TOPS  [checksums verified]
+  4 fp32 triples                46.21 TOPS  [checksums verified]
+  8 fp32 triples                40.09 TOPS  [checksums verified]
+
+-- memory bandwidth --
+  LDS read                    6337.32 GB/s  [checksums verified]
+  DRAM read                    240.85 GB/s  [checksums verified]
+  DRAM write                   221.23 GB/s  [checksums verified]
+  DRAM copy (read+write)       210.13 GB/s  [checksums verified]

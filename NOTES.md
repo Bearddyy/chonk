@@ -88,6 +88,13 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   UD-Q4_K_XL is an older revision with other sizes; local Qwen4 is ukisai Swift Q8_0). Matching needs the pinned
   36.2 GB download, or use tools/bench/gfx1151_peak.hip for a bandwidth ceiling instead.
 
+- User 2026-12-17: skip the Qwen4 speed check; use gufo's bandwidth tool. Rust may be installed with sudo.
+- Bandwidth (tools/bench/gfx1151_peak.hip, hipcc ROCm 10.1 from gufo-dev:edge, `-O3 --offload-arch=gfx1151`):
+  DRAM read 240.85 GB/s, write 221.23, copy 210.13; WMMA int8 57.19 TOPS, bf16 54.56 TFLOPS, fp32 FMA 22.05 TFLOPS.
+  Output in bench/gfx1151_peak.txt. 5.4 GB/token → 44.6 tok/s at peak read; ~35 at gufo's achieved 189 GB/s.
+- Host build is not just Rust: host ROCm 7.2.4 with /opt/rocm files gone, repo has ROCm 10.2, rocwmma missing,
+  and the system is behind the repos (openssl 3.6.3 installed vs 4.1.1), so ROCm 10.2 means a full -Syu.
+
 ## Stage 2
 - DESIGN.md drafted (commit 89c6931). Waiting for the user's OK.
 

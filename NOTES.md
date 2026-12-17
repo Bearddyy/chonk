@@ -191,6 +191,17 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   tokens each query scans all indexer keys: fine at 4K, far too slow for 64K. Next: batched indexer scores (WMMA)
   + batched top-k + batched sparse attention.
 
+## Needles through gufo serve (2026-12-17, BF16 mode, greedy, effort low, cache off)
+`ref/needle_test.py` (make_needle.py's haystack; sizes estimated, prompt_tokens reported by the server):
+| prompt tokens | depths | result | prefill tok/s | decode tok/s |
+|---|---|---|---|---|
+| ~808 | 0.1/0.5/0.9 | 3/3 | 358-364 | 19.1 |
+| ~3,337 | 0.1/0.5/0.9 | 3/3 | 341 | 18.8 |
+| ~6,690 | 0.1/0.5/0.9 | 3/3 | 319 | 18.6 |
+| ~16,870 | 0.1/0.5/0.9 | 3/3 | 279 | 17.9 |
+| 69,371 | 0.5 | 1/1 | 125 (557 s) | 15.8 |
+Long-context prefill and decode both pay for the per-query indexer scan over all keys (8 layers x ctx x 128 B).
+
 ## Next step
 1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from
    amplification); quality metric (KL over positions) for Q8_0 vs BF16 GDP/head.

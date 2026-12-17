@@ -2,3 +2,4 @@ ext/
 hf/
 weights/
 design_tensors.json
+.venv/

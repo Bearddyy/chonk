@@ -1,7 +1,7 @@
 // Runs the GPU engine on token ids, greedy-generates, and optionally dumps every block for comparison with the
 // CPU reference (ref/compare_dumps.py).
 // Usage: nemochonk_probe <model_dir> --tokens 1,2,3 [--gen N] [--dump DIR] [--gdp-bf16] [--head-bf16] [--ctx N]
-//        [--chunk-tokens N] [--logits FILE]
+//        [--prefill-chunk N] [--logits FILE]
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
   std::string dir = argv[1], dump_dir, logits_file;
   std::vector<std::int32_t> tokens;
   int gen = 0, ctx = 8192;
+  std::size_t prefill_chunk = 8;
   LoadOptions opt;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -35,6 +36,8 @@ int main(int argc, char** argv) {
       std::ifstream f(next());
       std::string t;
       while (std::getline(f, t, ',')) tokens.push_back(std::stoi(t));
+    } else if (a == "--prefill-chunk") {
+      prefill_chunk = static_cast<std::size_t>(std::stoul(next()));
     } else if (a == "--gen") {
       gen = std::stoi(next());
     } else if (a == "--dump") {
@@ -71,11 +74,12 @@ int main(int argc, char** argv) {
     std::vector<float> logits;
     std::vector<std::int32_t> out;
     auto t0 = std::chrono::steady_clock::now();
-    // Prefill in chunks of 8 so dumps line up with chunk positions.
-    for (std::size_t i = 0; i < tokens.size(); i += 8) {
-      std::vector<std::int32_t> chunk(tokens.begin() + i, tokens.begin() + std::min(tokens.size(), i + 8));
+    // Prefill in chunks (default 8, the GEMV path; larger chunks run the prefill GEMMs).
+    for (std::size_t i = 0; i < tokens.size(); i += prefill_chunk) {
+      std::vector<std::int32_t> chunk(tokens.begin() + i,
+                                      tokens.begin() + std::min(tokens.size(), i + prefill_chunk));
       pos = static_cast<int>(i);
-      e.Forward(*s, chunk, i + 8 >= tokens.size() ? &logits : nullptr, dumper);
+      e.Forward(*s, chunk, i + prefill_chunk >= tokens.size() ? &logits : nullptr, dumper);
     }
     auto t1 = std::chrono::steady_clock::now();
     const double pf = std::chrono::duration<double>(t1 - t0).count();

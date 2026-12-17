@@ -265,6 +265,231 @@ void GemvFmt(const GemvArgs& a, hipStream_t stream) {
   else GemvKernel<F, 8><<<grid, block, 0, stream>>>(a);
 }
 
+// ---------------------------------------------------------------- prefill GEMM (WMMA)
+
+using Frag = __attribute__((ext_vector_type(16))) short;
+using Acc = __attribute__((ext_vector_type(8))) float;
+
+__device__ __forceinline__ Frag LoadFrag(const bf16* p) {
+  union {
+    Frag f;
+    uint4 u[2];
+  } v;
+  v.u[0] = reinterpret_cast<const uint4*>(p)[0];
+  v.u[1] = reinterpret_cast<const uint4*>(p)[1];
+  return v.f;
+}
+
+// BF16 bits of a float that is exactly representable in BF16.
+__device__ __forceinline__ short ExactBf(float f) { return static_cast<short>(__float_as_uint(f) >> 16); }
+
+// 16 weights of column (output channel) c, K step ks, as a WMMA fragment. FP8/FP4 fold their power-of-two scale.
+template <Fmt F>
+__device__ __forceinline__ Frag LoadWeights(const char* wb, const char* sb, int c, int k, int ks) {
+  Frag f;
+  if constexpr (F == Fmt::kBf16) {
+    return LoadFrag(reinterpret_cast<const bf16*>(wb) + static_cast<std::size_t>(c) * k + ks * 16);
+  } else if constexpr (F == Fmt::kQ8) {
+    const uint4 u = *reinterpret_cast<const uint4*>(wb + static_cast<std::size_t>(c) * k + ks * 16);
+    const std::uint32_t x[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int b = 0; b < 4; ++b)
+        f[j * 4 + b] = ExactBf(static_cast<float>(static_cast<std::int8_t>((x[j] >> (8 * b)) & 0xFFu)));
+    return f;
+  } else if constexpr (F == Fmt::kFp8) {
+    const float scale = E8m0(static_cast<std::uint8_t>(sb[static_cast<std::size_t>(c) * (k / 32) + ks / 2]));
+    const uint4 u = *reinterpret_cast<const uint4*>(wb + static_cast<std::size_t>(c) * k + ks * 16);
+    const std::uint32_t x[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int b = 0; b < 4; ++b) f[j * 4 + b] = ExactBf(Fp8((x[j] >> (8 * b)) & 0xFFu) * scale);
+    return f;
+  } else {
+    const float scale = E8m0(static_cast<std::uint8_t>(sb[static_cast<std::size_t>(c) * (k / 32) + ks / 2]));
+    const uint2 u = *reinterpret_cast<const uint2*>(wb + static_cast<std::size_t>(c) * (k / 2) + ks * 8);
+    const std::uint32_t x[2] = {u.x, u.y};
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const std::uint32_t byte = (x[j] >> (8 * b)) & 0xFFu;
+        f[j * 8 + b * 2] = ExactBf(kFp4[byte & 0xFu] * scale);
+        f[j * 8 + b * 2 + 1] = ExactBf(kFp4[byte >> 4] * scale);
+      }
+    return f;
+  }
+}
+
+__device__ __forceinline__ void StoreOut(Epi epi, void* out, std::size_t index, float v) {
+  switch (epi) {
+    case Epi::kF32:
+      static_cast<float*>(out)[index] = v;
+      return;
+    case Epi::kBf16:
+      static_cast<bf16*>(out)[index] = ToBf(v);
+      return;
+    case Epi::kRelu2Dense: {
+      const float c = 16.0f * tanhf(RoundBf(v) / 16.0f);
+      const float r = fmaxf(c, 0.0f);
+      static_cast<bf16*>(out)[index] = ToBf(r * r);
+      return;
+    }
+    case Epi::kRelu2Expert: {
+      const float c = RoundBf(16.0f * tanhf(RoundBf(v) / 16.0f));
+      const float r = fmaxf(c, 0.0f);
+      static_cast<bf16*>(out)[index] = ToBf(r * r);
+      return;
+    }
+  }
+}
+
+// Block: NW waves over output channels, each WN fragments of 16 channels; all waves share WT fragments of 16 rows
+// (tokens or expert slots). WMMA operand a = activations (rows), b = weights (channels): accumulator element l of
+// lane holds row 2l + lane/16, channel lane%16.
+template <Fmt F, int WT, int WN, int NW, bool Expert>
+__global__ __launch_bounds__(NW * 32) void GemmKernel(GemmArgs a) {
+  constexpr int RowsPerBlock = WT * 16, ColsPerBlock = NW * WN * 16;
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, sl = lane & 15;
+  const char* wb = static_cast<const char*>(a.m.w);
+  const char* sb = static_cast<const char*>(a.m.s);
+  int rows, first;
+  std::int32_t base = 0;
+  if constexpr (Expert) {
+    if (static_cast<int>(blockIdx.x) >= *a.work_count) return;
+    const ExpertWork w = a.work[blockIdx.x];
+    wb += static_cast<std::size_t>(w.expert) * a.m.w_stride;
+    sb += static_cast<std::size_t>(w.expert) * a.m.s_stride;
+    rows = w.count;
+    first = 0;
+    base = w.first;
+  } else {
+    rows = a.tokens;
+    first = blockIdx.x * RowsPerBlock;
+  }
+  const int n = a.m.n, k = a.m.k;
+  const int c0 = blockIdx.y * ColsPerBlock + wave * WN * 16;
+  // Source rows of this lane's a-fragments.
+  const bf16* xr[WT];
+#pragma unroll
+  for (int i = 0; i < WT; ++i) {
+    const int r = min(first + i * 16 + sl, rows - 1);
+    std::int32_t src = r;
+    if constexpr (Expert) src = a.order[base + r] / a.x_div;
+    xr[i] = a.x + static_cast<std::size_t>(src) * a.ldx;
+  }
+  int cw[WN];
+#pragma unroll
+  for (int j = 0; j < WN; ++j) cw[j] = min(c0 + j * 16 + sl, n - 1);
+  Acc acc[WT][WN];
+#pragma unroll
+  for (int i = 0; i < WT; ++i)
+#pragma unroll
+    for (int j = 0; j < WN; ++j) acc[i][j] = Acc{};
+  const int groups = k / 32;
+  for (int g = 0; g < groups; ++g) {
+    Acc part[WT][WN];
+    if constexpr (F == Fmt::kQ8) {
+#pragma unroll
+      for (int i = 0; i < WT; ++i)
+#pragma unroll
+        for (int j = 0; j < WN; ++j) part[i][j] = Acc{};
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int ks = g * 2 + h;
+      Frag xa[WT], wf[WN];
+#pragma unroll
+      for (int i = 0; i < WT; ++i) xa[i] = LoadFrag(xr[i] + ks * 16);
+#pragma unroll
+      for (int j = 0; j < WN; ++j) wf[j] = LoadWeights<F>(wb, sb, cw[j], k, ks);
+#pragma unroll
+      for (int i = 0; i < WT; ++i)
+#pragma unroll
+        for (int j = 0; j < WN; ++j) {
+          if constexpr (F == Fmt::kQ8)
+            part[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa[i], wf[j], part[i][j]);
+          else
+            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa[i], wf[j], acc[i][j]);
+        }
+    }
+    if constexpr (F == Fmt::kQ8) {
+#pragma unroll
+      for (int j = 0; j < WN; ++j) {
+        const float d = __half2float(reinterpret_cast<const __half*>(sb)[static_cast<std::size_t>(cw[j]) * groups + g]);
+#pragma unroll
+        for (int i = 0; i < WT; ++i)
+#pragma unroll
+          for (int l = 0; l < 8; ++l) acc[i][j][l] = fmaf(part[i][j][l], d, acc[i][j][l]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < WT; ++i)
+#pragma unroll
+    for (int j = 0; j < WN; ++j) {
+      const int c = c0 + j * 16 + sl;
+      if (c >= n) continue;
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        const int r = first + i * 16 + 2 * l + (lane >> 4);
+        if (r >= rows) continue;
+        std::size_t out_row = static_cast<std::size_t>(r);
+        if constexpr (Expert) out_row = static_cast<std::size_t>(a.order[base + r]);
+        StoreOut(a.epi, a.out, out_row * a.ldo + c, acc[i][j][l]);
+      }
+    }
+}
+
+template <Fmt F>
+void GemmFmt(const GemmArgs& a, hipStream_t stream) {
+  if (a.m.experts) {
+    constexpr int WT = kExpertTile / 16, WN = 4, NW = 4;
+    const dim3 grid(a.max_work, (a.m.n + NW * WN * 16 - 1) / (NW * WN * 16));
+    GemmKernel<F, WT, WN, NW, true><<<grid, NW * 32, 0, stream>>>(a);
+    return;
+  }
+  constexpr int WT = 4, WN = 2, NW = 4;
+  const dim3 grid((a.tokens + WT * 16 - 1) / (WT * 16), (a.m.n + NW * WN * 16 - 1) / (NW * WN * 16));
+  GemmKernel<F, WT, WN, NW, false><<<grid, NW * 32, 0, stream>>>(a);
+}
+
+// One block: count slots per expert, lay out work items, scatter slots into expert order.
+__global__ __launch_bounds__(1024) void ExpertPlanKernel(const std::int32_t* ids, int slots, int experts,
+                                                         std::int32_t* order, ExpertWork* work,
+                                                         std::int32_t* work_count) {
+  __shared__ int count[1024], cursor[1024];
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) count[e] = 0;
+  __syncthreads();
+  for (int s = threadIdx.x; s < slots; s += blockDim.x) atomicAdd(&count[ids[s]], 1);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int offset = 0, items = 0;
+    for (int e = 0; e < experts; ++e) {
+      cursor[e] = offset;
+      for (int f = 0; f < count[e]; f += kExpertTile)
+        work[items++] = ExpertWork{e, offset + f, min(kExpertTile, count[e] - f), 0};
+      offset += count[e];
+    }
+    *work_count = items;
+  }
+  __syncthreads();
+  for (int s = threadIdx.x; s < slots; s += blockDim.x) order[atomicAdd(&cursor[ids[s]], 1)] = s;
+}
+
+__global__ void ActQuantKernel(const bf16* x, int ldx, int k, bf16* out, int ldo) {
+  const int t = blockIdx.y, g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= k / 32) return;
+  float v[32];
+  LoadBf16x32(x + static_cast<std::size_t>(t) * ldx + g * 32, v);
+  FakeMxfp8(v);
+  bf16* o = out + static_cast<std::size_t>(t) * ldo + g * 32;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) o[i] = ToBf(v[i]);
+}
+
 // ---------------------------------------------------------------- residual streams
 
 __global__ void WideReadKernel(const bf16* S, int streams, int D, const float* f, const bf16* w, float eps, bf16* out) {
@@ -756,6 +981,33 @@ void Gemv(const GemvArgs& a, hipStream_t stream) {
     case Fmt::kFp4: GemvFmt<Fmt::kFp4>(a, stream); break;
   }
   LAUNCH_CHECK("Gemv");
+}
+
+void Gemm(const GemmArgs& a, hipStream_t stream) {
+  if (a.m.k % 32 != 0) throw std::invalid_argument("Gemm: k must be a multiple of 32");
+  if (a.m.experts ? (!a.order || !a.work || !a.work_count || a.max_work <= 0) : a.tokens <= 0)
+    throw std::invalid_argument("Gemm: no rows");
+  switch (a.m.fmt) {
+    case Fmt::kBf16: GemmFmt<Fmt::kBf16>(a, stream); break;
+    case Fmt::kQ8: GemmFmt<Fmt::kQ8>(a, stream); break;
+    case Fmt::kFp8: GemmFmt<Fmt::kFp8>(a, stream); break;
+    case Fmt::kFp4: GemmFmt<Fmt::kFp4>(a, stream); break;
+  }
+  LAUNCH_CHECK("Gemm");
+}
+
+void ExpertPlan(const std::int32_t* ids, int slots, int experts, std::int32_t* order, ExpertWork* work,
+                std::int32_t* work_count, hipStream_t stream) {
+  if (experts > 1024) throw std::invalid_argument("ExpertPlan: experts");
+  ExpertPlanKernel<<<1, 1024, 0, stream>>>(ids, slots, experts, order, work, work_count);
+  LAUNCH_CHECK("ExpertPlan");
+}
+
+void ActQuant(const bf16* x, int ldx, int T, int k, bf16* out, int ldo, hipStream_t stream) {
+  if (k % 32 != 0) throw std::invalid_argument("ActQuant: k");
+  const int groups = k / 32;
+  ActQuantKernel<<<dim3((groups + 63) / 64, T), 64, 0, stream>>>(x, ldx, k, out, ldo);
+  LAUNCH_CHECK("ActQuant");
 }
 
 void WideRead(const bf16* S, int T, int streams, int D, const float* f, const bf16* w, float eps, bf16* out,

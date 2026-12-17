@@ -176,6 +176,21 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   checkpoint + 28 prefilled), repeat after other, multi-turn (632 restored + 20), 3 concurrent repeats, 3 concurrent
   fresh prompts. No WARN/ERROR in the server log.
 
+## Prefill GEMMs (2026-12-17)
+- `ops.hip` Gemm: WMMA bf16 16x16x16 (a = activations, b = weights decoded in registers: FP8/FP4 with the E8M0
+  scale folded exactly, Q8_0 as int8 with the f16 scale applied per 32-group in f32), dense tile 64 tokens x 128
+  channels (4 waves), experts: ExpertPlan (one block: count, work items of <= 32 slots, scatter) + grouped tile
+  32 slots x 256 channels. ActQuant = the MXFP8 fake quant as a separate exact pass. Engine passes up to 1024 tokens;
+  <= 8 tokens keep the GEMV kernels. Runner/adapter prefill pass 1024.
+- Primes (24 tok, one 24-token pass, BF16): greedy 24/24 = reference; block errors as before (final streams rel
+  5.4e-2 / cos 0.99855, router ids 95-99% equal).
+- 3K needle (2993 tok, 1024-token passes): **both modes = reference's 31-token greedy** (JESH96). Prefill
+  BF16 8.30 s = **361 tok/s**, Q8_0 7.91 s = **378 tok/s** (was ~41). Decode unchanged (18.9 / 23.4 tok/s).
+- api_test 5/5 and cache_test 10/10 again on the new path, no WARN/ERROR.
+- Known limit: DSA in prefill is still a per-token loop (indexer scores + top-k + attention per query). Past 2048
+  tokens each query scans all indexer keys: fine at 4K, far too slow for 64K. Next: batched indexer scores (WMMA)
+  + batched top-k + batched sparse attention.
+
 ## Next step
 1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from
    amplification); quality metric (KL over positions) for Q8_0 vs BF16 GDP/head.

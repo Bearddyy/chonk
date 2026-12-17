@@ -53,6 +53,40 @@ struct GemvArgs {
 };
 void Gemv(const GemvArgs& a, hipStream_t stream);
 
+// Prefill projections on WMMA (BF16 operands, f32 accumulation). Weights decode exactly to BF16 (FP8/FP4 with their
+// power-of-two scale; Q8_0 as int8, its f16 scale applied per 32-group in f32). x must already be quantised when
+// the projection quantises activations (ActQuant).
+//
+// Experts: slots sorted by expert (ExpertPlan); work item i = {expert, first index into order, count <= 32}.
+struct ExpertWork {
+  std::int32_t expert, first, count, pad;
+};
+struct GemmArgs {
+  Mat m;
+  const bf16* x = nullptr;  // [rows][ldx]
+  int ldx = 0;
+  void* out = nullptr;      // [rows][ldo]
+  int ldo = 0;
+  int tokens = 0;           // dense rows
+  // Expert mode (m.experts > 0): slot order[i] uses x row order[i] / x_div and out row order[i].
+  const std::int32_t* order = nullptr;
+  const ExpertWork* work = nullptr;
+  const std::int32_t* work_count = nullptr;  // device
+  int max_work = 0;
+  int x_div = 1;
+  Epi epi = Epi::kBf16;
+};
+void Gemm(const GemmArgs& a, hipStream_t stream);
+// Slots per expert work item.
+inline constexpr int kExpertTile = 32;
+// Upper bound on work items for `slots` slots over `experts` experts.
+inline int MaxExpertWork(int slots, int experts) { return slots / kExpertTile + experts + 1; }
+// Sorts slots (ids [slots], values < experts <= 1024) by expert into order and builds the work list.
+void ExpertPlan(const std::int32_t* ids, int slots, int experts, std::int32_t* order, ExpertWork* work,
+                std::int32_t* work_count, hipStream_t stream);
+// out[t] = Mistral's dynamic MXFP8 fake-quant of x[t][0..k) per 32 (k % 32 == 0); out may equal x when ldo == ldx.
+void ActQuant(const bf16* x, int ldx, int T, int k, bf16* out, int ldo, hipStream_t stream);
+
 // S [T][streams][D]: out[t] = RMSNorm(bf16(sum_i f[i] S[t][i]), w).
 void WideRead(const bf16* S, int T, int streams, int D, const float* f /*host-constant, device ptr*/,
               const bf16* w, float eps, bf16* out, hipStream_t stream);

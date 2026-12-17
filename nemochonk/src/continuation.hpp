@@ -60,7 +60,7 @@ class ContinuationAdapter final : public cache::Adapter {
   [[nodiscard]] bool Invalidate(cache::Slot&) noexcept override;
 
   // Prefill rows per engine call; PlanPrefill splits at these.
-  static constexpr cache::Rows kPrefillPass = 32;
+  static constexpr cache::Rows kPrefillPass = 1024;
 
  private:
   class State;

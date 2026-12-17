@@ -5,3 +5,4 @@ design_tensors.json
 .venv/
 ref/out/
 build/
+__pycache__/

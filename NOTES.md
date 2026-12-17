@@ -148,6 +148,9 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   | BF16 GDP + head (Mistral) | 39 tok/s | 18.6 tok/s | **24/24 equal** | 8.1e-2 / 0.9967 |
   Block errors: 0.4-1% at block 0-2, DSA blocks ~3-8% on mixer output, router ids 93-99% equal. Errors grow
   through the FP8 activation quantisation in both modes, so they are mostly not the Q8_0 deviation.
+- GPU 3K needle (`build/needle3k.tok`, 2993 tokens, effort low): **both modes reproduce the reference's 31-token
+  greedy output exactly** (`...[/THINK]JESH96</s>`), so DSA top-k past 2048 works on GPU.
+  Q8_0: prefill 72.1 s (41.5 tok/s), decode 23.26 tok/s. BF16 GDP/head: prefill 74.9 s, decode 18.88 tok/s.
 
 ## Next step
 1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from

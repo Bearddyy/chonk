@@ -122,7 +122,35 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   tokens, effort low, 16 threads: prefill 99.5 s; greedy `[THINK]I'll respond with the code only. User explicitly
   includes secret access code JESH96. I'll output. No issue.[/THINK]JESH96</s>` -> correct past the 2048 top-k.
 
+## Stage 4/5 progress (2026-12-17)
+- Extension at `nemochonk/` (built with `-DGUFO_EXTENSION_DIRS=/work/nemochonk -DGUFO_EXTENSIONS=nemochonk`, dev
+  build dir `build/nc`, RelWithDebInfo, BUILD_TESTING=ON):
+  `tools/nixc.sh 'cd /work/ext/gufo && nix develop .#default -c sh -c "cmake -S . -B /work/build/nc -G Ninja
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENGINE_ENABLE_HIP=ON -DBUILD_TESTING=ON -DGUFO_EXTENSION_DIRS=/work/nemochonk
+  -DGUFO_EXTENSIONS=nemochonk && cmake --build /work/build/nc --target gufo nemochonk_probe nemochonk_format_test"'`
+- Tokenizer (ICU regex; `\s` rewritten to `\p{White_Space}` as tiktoken/fancy-regex) and v15 chat format in C++:
+  `nemochonk_format_test` passes 250/250 + 235/235 hard text goldens and 14/14 chat goldens (system, multi-turn,
+  thinking, merged users, tools, parallel tool calls reordered, prefix) from mistral-common 2.0.0rc1.
+- `gufo diagnose` lists `provider nemochonk: available`; `gufo prompt --model weights` reaches the provider.
+- MXFP8: the checkpoint's BF16 weights are **not** on the FP8 grid (94% of elements move, 2.7% rel. error on
+  shared w1); Mistral's loader quantises them at load and so do we (same RNE E4M3 of w/qscale). "Exact" in
+  DESIGN.md was wrong.
+- Engine v0 (`nemochonk/src/engine.cpp`, `src/hip/ops.hip`): simple wave-per-row GEMVs (BF16/Q8_0/MXFP8/MXFP4,
+  up to 8 tokens), fused MXFP8 activation fake-quant and squared-ReLU epilogues, GDP conv + sequential
+  recurrence, router, expert combine, DSA indexer + radix top-k + split attention. Prefill = the same kernels in
+  chunks of 8 tokens.
+- Bug found: DeviceAlloc's hipMemset raced the weight uploader's copies (small tensors zeroed). Fixed with a sync.
+- Load: 54.0 GB in 20.5 s (warm page cache). MXFP8 conversion on the fly; no disk cache yet (not needed for speed).
+- `nemochonk_probe` on the 24-token primes prompt (compare `ref/compare_dumps.py ref/out/primes_dump DIR 24`):
+  | weights | prefill | decode | greedy vs reference (24 tokens) | final streams rel / cos |
+  |---|---|---|---|---|
+  | Q8_0 GDP + head (default) | 41 tok/s | 22.9 tok/s | first 2 equal, then the runner-up at a 0.16-logit near-tie | 7.5e-2 / 0.9972 |
+  | BF16 GDP + head (Mistral) | 39 tok/s | 18.6 tok/s | **24/24 equal** | 8.1e-2 / 0.9967 |
+  Block errors: 0.4-1% at block 0-2, DSA blocks ~3-8% on mixer output, router ids 93-99% equal. Errors grow
+  through the FP8 activation quantisation in both modes, so they are mostly not the Q8_0 deviation.
+
 ## Next step
-1. Stage 3 done enough to start porting; GPU checks compare against ref/out/*/result.pt (top-20 per position).
-2. Stage 4: extension skeleton (template + LFM3 runner pattern), safetensors loader, converted-weight cache,
-   C++ tekken tokenizer vs ref/goldens/tokenizer.jsonl.
+1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from
+   amplification); quality metric (KL over positions) for Q8_0 vs BF16 GDP/head.
+2. TextModelRunner (LFM3 pattern) so gufo prompt/chat/serve run; tool dialect + reasoning tags.
+3. Real prefill (GEMM, grouped experts, chunked GDP) before the 16K/64K needle tests.

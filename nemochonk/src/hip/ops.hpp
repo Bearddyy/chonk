@@ -1,0 +1,132 @@
+// Device operators for NemoChonk. Activations are BF16 (uint16_t storage) unless noted; every function
+// enqueues on `stream` and returns immediately.
+#ifndef NEMOCHONK_HIP_OPS_HPP_
+#define NEMOCHONK_HIP_OPS_HPP_
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace nemochonk::gpu {
+
+using bf16 = std::uint16_t;
+
+enum class Fmt : std::uint8_t {
+  kBf16,   // w: bf16 [n][k]
+  kQ8,     // w: int8 [n][k], s: f16 [n][k/32]
+  kFp8,    // w: E4M3 [n][k], s: E8M0 u8 [n][k/32]   (MXFP8)
+  kFp4,    // w: E2M1 packed u8 [n][k/2] (element 2i low nibble), s: E8M0 u8 [n][k/32]   (MXFP4)
+};
+
+// A weight matrix, or with `experts` > 0 a stack of equally shaped expert matrices.
+struct Mat {
+  Fmt fmt = Fmt::kBf16;
+  int n = 0, k = 0;
+  const void* w = nullptr;
+  const void* s = nullptr;
+  int experts = 0;
+  std::size_t w_stride = 0, s_stride = 0;  // bytes between experts
+};
+
+enum class Epi : std::uint8_t {
+  kBf16,        // out = bf16(acc)
+  kF32,         // out = acc (f32)
+  kRelu2Dense,  // out = bf16(relu(16 tanh(bf16(acc)/16))^2)  (f32 inside)
+  kRelu2Expert, // c = bf16(16 tanh(bf16(acc)/16)); out = bf16(relu(c)^2)
+};
+
+struct GemvArgs {
+  Mat m;
+  const bf16* x = nullptr;   // activations [rows][ldx]
+  int ldx = 0;
+  void* out = nullptr;       // [rows][ldo] of bf16 or f32
+  int ldo = 0;
+  int tokens = 1;            // dense: rows of x/out processed together (1..8)
+  // Expert mode (m.experts > 0): `slots` independent rows; slot i uses expert ids[i], x row i / x_div,
+  // out row i.
+  const std::int32_t* ids = nullptr;
+  int slots = 0;
+  int x_div = 1;
+  bool act_quant = false;    // fake-quantise x to MXFP8 per 32 (Mistral's dynamic activation quant)
+  Epi epi = Epi::kBf16;
+};
+void Gemv(const GemvArgs& a, hipStream_t stream);
+
+// S [T][streams][D]: out[t] = RMSNorm(bf16(sum_i f[i] S[t][i]), w).
+void WideRead(const bf16* S, int T, int streams, int D, const float* f /*host-constant, device ptr*/,
+              const bf16* w, float eps, bf16* out, hipStream_t stream);
+// S[t][i] = bf16(S[t][i] * ret[i] + (u[t] + u2[t]) * wr[i]); u2 may be null.
+void WideWrite(bf16* S, int T, int streams, int D, const bf16* u, const bf16* u2, const float* ret,
+               const float* wr, hipStream_t stream);
+// S[t][i] = emb[tokens[t]] for all streams.
+void Embed(const bf16* emb, const std::int32_t* tokens, int T, int streams, int D, bf16* S, hipStream_t stream);
+
+// out[t] = bf16(RMSNorm(x[t]) * w), x f32 or bf16 rows of D.
+void RmsNormF32(const float* x, int T, int D, const bf16* w, float eps, bf16* out, hipStream_t stream);
+// out[t] = bf16(LayerNorm(x[t]) * w + b)
+void LayerNorm(const bf16* x, int ldx, int T, int D, const bf16* w, const bf16* b, float eps, bf16* out, int ldo,
+               hipStream_t stream);
+
+// GDP. proj [T][ldp]: q|k|v|z|... ; conv over the first C = q+k+v channels with state [conv-1][C].
+void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw /*[C][4]*/, bf16* conv_state,
+             bf16* y /*[T][C]*/, hipStream_t stream);
+struct GdpArgs {
+  const bf16* y;      // [T][C] conv output: q [H*K] | k [H*U*K] | v [H*U*V]
+  const bf16* db;     // [T][ldd] decay logits [H] then beta logits [H*U]
+  int ldd;
+  const float* nexpA;  // [H] = -exp(A_log)
+  const float* dt_bias;  // [H]
+  float* state;        // [H][V][K] f32
+  bf16* out;           // [T][H*V]
+  int T, H, K, V, U;
+  float q_scale;
+};
+void GdpRecurrence(const GdpArgs& a, hipStream_t stream);
+// out[t][h*V+i] = bf16(rmsnorm_h(o * silu(z)) * w)
+void GdpGateNorm(const bf16* o, const bf16* z, int ldz, int T, int H, int V, const float* w, float eps,
+                 bf16* out, hipStream_t stream);
+
+// Router: logits f32 [T][E]; ids [T][topk], weights f32 [T][topk].
+void Router(const float* logits, int T, int E, const float* bias, int topk, float scale, std::int32_t* ids,
+            float* weights, hipStream_t stream);
+// y[t] = bf16(RMSNorm(bf16(sum over slots in ascending expert id of bf16 eo[t][s] * w[t][s])) * norm)
+void ExpertCombine(const bf16* eo /*[T*topk][D]*/, const std::int32_t* ids, const float* weights, int T, int topk,
+                   int D, const bf16* norm, float eps, bf16* y, hipStream_t stream);
+
+// DSA. Fake-quant KV rows (pow2-ceil scale per 128) into the cache: codes u8 [pos][D], scales f32 [pos][D/128].
+void KvStore(const bf16* x, int ldx, int T, int D, std::uint8_t* codes, float* scales, int pos0,
+             hipStream_t stream);
+// Indexer query: q [T][H][Di] bf16 -> q8 f32 values and per-head weight w_eff = bf16 w * q_scale * wscale.
+void IndexerQuery(const bf16* q, int ldq, const bf16* w, int ldw, int T, int H, int Di, float wscale, float* q8,
+                  float* w_eff, hipStream_t stream);
+// Indexer key: bf16 [T][Di] (already LayerNorm'd) -> ue8m0 FP8 codes + scale into the cache at pos0.
+void IndexerKeyStore(const bf16* k, int ldk, int T, int Di, std::uint8_t* codes, float* scales, int pos0,
+                     hipStream_t stream);
+// scores[n] = sum_h relu(q8[h] . kdq[n]) * w_eff[h], n < ctx.
+void IndexerScores(const float* q8, const float* w_eff, int H, int Di, const std::uint8_t* codes,
+                   const float* scales, int ctx, float* scores, hipStream_t stream);
+// Indices of the `k` largest of scores[0..n) (unordered) into sel; scratch >= 1 KB.
+void TopK(const float* scores, int n, int k, std::int32_t* sel, std::uint32_t* scratch, hipStream_t stream);
+// out [H][D] bf16 = softmax(q . K[sel] * scale) V[sel]; sel null means positions 0..count-1.
+struct AttnArgs {
+  const bf16* q;  // [H][D]
+  int H, D;
+  const std::uint8_t* kc;
+  const float* ks;
+  const std::uint8_t* vc;
+  const float* vs;
+  const std::int32_t* sel;
+  int count;
+  float scale;
+  float* partial;  // scratch: chunks * H * (D + 2) floats
+  bf16* out;
+};
+void SparseAttention(const AttnArgs& a, hipStream_t stream);
+std::size_t AttentionScratchFloats(int count, int H, int D);
+
+// argmax of f32 logits [n] -> idx (int32, device).
+void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream);
+
+}  // namespace nemochonk::gpu
+#endif

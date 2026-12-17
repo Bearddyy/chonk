@@ -6,22 +6,55 @@
   "entry": "nemochonk_register",
   "registration_target": "gufo_nemochonk",
   "depends": [],
-  "platforms": ["linux"],
+  "platforms": [
+    "linux"
+  ],
   "providers": [
     {
       "id": "nemochonk",
       "capability": "text_generation",
-      "keys": ["safetensors:nemochonk"],
-      "model_ids": ["NemoChonk-Nano-95B-A7B-Preview", "nemochonk-nano", "mistral-5-nano"],
+      "keys": [
+        "safetensors:nemochonk"
+      ],
+      "model_ids": [
+        "NemoChonk-Nano-95B-A7B-Preview",
+        "nemochonk-nano",
+        "mistral-5-nano"
+      ],
       "target": "gufo_nemochonk_text",
       "entry": "nemochonk_provider_register"
     }
   ],
   "options": [],
   "targets": {
-    "gufo_nemochonk": { "requires": [] },
-    "gufo_nemochonk_text": { "requires": ["hip"] },
-    "nemochonk_format_test": { "requires": ["testing"], "role": "test" }
+    "gufo_nemochonk": {
+      "requires": []
+    },
+    "gufo_nemochonk_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_nemochonk_text": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "nemochonk_format_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    }
   },
-  "licenses": ["LICENSE"]
+  "licenses": [
+    "LICENSE"
+  ]
 }

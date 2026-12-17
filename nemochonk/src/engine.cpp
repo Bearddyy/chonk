@@ -1,0 +1,723 @@
+#include "engine.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <gufo/ext/experimental/weight_upload.hpp>
+#include <stdexcept>
+#include <thread>
+
+#include "checkpoint.hpp"
+
+namespace nemochonk {
+namespace {
+
+using gpu::bf16;
+using gpu::Fmt;
+using gpu::Mat;
+using D = gufo::safetensors::Dtype;
+
+void Check(hipError_t e, const char* what) {
+  if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+}
+
+template <class F>
+void ParallelFor(std::size_t n, F&& f) {
+  const unsigned threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+  if (n < 64) {
+    for (std::size_t i = 0; i < n; ++i) f(i);
+    return;
+  }
+  std::atomic<std::size_t> next{0};
+  std::vector<std::thread> pool;
+  for (unsigned t = 0; t < threads; ++t)
+    pool.emplace_back([&] {
+      for (;;) {
+        const std::size_t i = next.fetch_add(64);
+        if (i >= n) return;
+        for (std::size_t j = i; j < std::min(n, i + 64); ++j) f(j);
+      }
+    });
+  for (auto& th : pool) th.join();
+}
+
+// Host E4M3 rounding (same as the device code).
+float RoundE4m3(float x) {
+  const float ax = std::fabs(x);
+  float r;
+  if (ax < 0.015625f) {
+    r = std::nearbyint(ax * 512.0f) / 512.0f;
+  } else {
+    std::uint32_t b;
+    std::memcpy(&b, &ax, 4);
+    const int e = static_cast<int>(b >> 23) - 127;
+    const float step = std::ldexp(1.0f, e - 3);
+    r = std::nearbyint(ax / step) * step;
+  }
+  return std::copysign(r, x);
+}
+std::uint8_t EncodeE4m3(float r) {
+  std::uint32_t b;
+  std::memcpy(&b, &r, 4);
+  const std::uint32_t sign = (b >> 31) << 7;
+  const float ar = std::fabs(r);
+  if (ar == 0.0f) return static_cast<std::uint8_t>(sign);
+  if (ar < 0.015625f) return static_cast<std::uint8_t>(sign | static_cast<std::uint32_t>(ar * 512.0f));
+  std::memcpy(&b, &ar, 4);
+  return static_cast<std::uint8_t>(sign | (((b >> 23) - 127 + 7) << 3) | ((b >> 20) & 7u));
+}
+float DecodeE4m3(std::uint8_t c) {
+  const std::uint32_t e = (c >> 3) & 0xFu, m = c & 7u;
+  const float v = e ? std::ldexp(1.0f + static_cast<float>(m) / 8.0f, static_cast<int>(e) - 7)
+                    : static_cast<float>(m) / 512.0f;
+  return (c & 0x80u) ? -v : v;
+}
+
+std::uint16_t HalfBits(float f) {
+  const _Float16 h = static_cast<_Float16>(f);
+  std::uint16_t b;
+  std::memcpy(&b, &h, 2);
+  return b;
+}
+float HalfValue(std::uint16_t b) {
+  _Float16 h;
+  std::memcpy(&h, &b, 2);
+  return static_cast<float>(h);
+}
+
+float Sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------ allocation
+
+DeviceAlloc::~DeviceAlloc() {
+  for (void* p : blocks_) (void)hipFree(p);
+}
+
+void* DeviceAlloc::Get(std::size_t bytes) {
+  bytes = (bytes + 255) / 256 * 256;
+  bytes_ += bytes;
+  if (bytes >= (64u << 20)) {
+    void* p = nullptr;
+    Check(hipMalloc(&p, bytes), "hipMalloc");
+    Check(hipMemset(p, 0, bytes), "hipMemset");
+    // The weight uploader copies on its own streams: the zeroing must land first.
+    Check(hipDeviceSynchronize(), "hipMemset");
+    blocks_.push_back(p);
+    return p;
+  }
+  if (bytes > left_) {
+    const std::size_t block = 256u << 20;
+    void* p = nullptr;
+    Check(hipMalloc(&p, block), "hipMalloc");
+    Check(hipMemset(p, 0, block), "hipMemset");
+    Check(hipDeviceSynchronize(), "hipMemset");
+    blocks_.push_back(p);
+    cur_ = static_cast<char*>(p);
+    left_ = block;
+  }
+  void* p = cur_;
+  cur_ += bytes;
+  left_ -= bytes;
+  return p;
+}
+
+// ------------------------------------------------------------------------------------------------ weights
+
+struct GdpW {
+  Mat qkvz, db, wo;
+  const float *conv, *nexpA, *dtb, *onorm;
+};
+struct DsaW {
+  Mat qkv, wo, wqb, kwp;
+  const bf16 *qn_w, *qn_b, *kn_w, *kn_b;
+};
+struct FfnW {
+  Mat w1, w2;
+};
+struct MoeW {
+  Mat gate, down, up, e1, e2;
+  FfnW shared;
+  const float* bias;
+  const bf16* rnorm;
+};
+struct ConnW {
+  const float* rf = nullptr;  // read factors [streams]
+  const bf16* norm = nullptr;
+  const float* ret = nullptr;
+  const float* wr = nullptr;
+};
+struct BlockW {
+  ConnW attn, ffn;
+  const float* sc_rf = nullptr;
+  const bf16* sc_norm = nullptr;
+  GdpW gdp{};
+  DsaW dsa{};
+  FfnW dense{};
+  MoeW moe{};
+};
+
+struct Model {
+  DeviceAlloc mem;
+  std::vector<BlockW> blocks;
+  const bf16* emb = nullptr;
+  Mat head;
+  const float* ro_rf = nullptr;
+  const bf16* final_norm = nullptr;
+  std::size_t fp8_inexact = 0;
+};
+
+namespace {
+
+class Loader {
+ public:
+  Loader(const Checkpoint& ck, Model& m) : ck_(ck), m_(m) {
+    std::string error;
+    up_ = gufo::hip::WeightUpload::Create(ck.Regions(), &error);
+    if (!up_) throw std::runtime_error("weight upload: " + error);
+  }
+  void Finish() {
+    std::string error;
+    if (!up_->Finish(&error)) throw std::runtime_error("weight upload: " + error);
+  }
+
+  // Raw device copy of one tensor straight from the file.
+  void* Raw(const std::string& name) {
+    const auto& t = ck_.Get(name);
+    void* d = m_.mem.Get(t.bytes);
+    Copy(t.data, t.bytes, d);
+    return d;
+  }
+  void Copy(const void* host_in_mapping, std::size_t bytes, void* dev) {
+    std::string error;
+    if (!up_->CopyMapped(host_in_mapping, bytes, dev, &error)) throw std::runtime_error("weight upload: " + error);
+  }
+  const float* Floats(const std::vector<float>& v) {
+    void* d = m_.mem.Get(v.size() * 4);
+    Check(hipMemcpy(d, v.data(), v.size() * 4, hipMemcpyHostToDevice), "hipMemcpy");
+    return static_cast<const float*>(d);
+  }
+  const bf16* Bf16(const std::string& name) {
+    const auto& t = ck_.Get(name);
+    if (t.dtype != D::kBF16) throw std::runtime_error(name + ": expected BF16");
+    return static_cast<const bf16*>(Raw(name));
+  }
+  const float* F32(const std::string& name) { return Floats(ck_.F32(name)); }
+
+  // Rows of the named BF16 matrices, concatenated, in format fmt.
+  Mat Matrix(const std::vector<std::string>& names, Fmt fmt) {
+    int n = 0, k = -1;
+    for (const auto& nm : names) {
+      const auto& t = ck_.Get(nm + ".weight");
+      if (t.dtype != D::kBF16 || t.shape.size() != 2) throw std::runtime_error(nm + ": expected a BF16 matrix");
+      if (k >= 0 && static_cast<int>(t.shape[1]) != k) throw std::runtime_error(nm + ": column mismatch");
+      k = static_cast<int>(t.shape[1]);
+      n += static_cast<int>(t.shape[0]);
+    }
+    Mat m;
+    m.fmt = fmt;
+    m.n = n;
+    m.k = k;
+    const std::size_t elems = static_cast<std::size_t>(n) * k;
+    if (fmt == Fmt::kBf16) {
+      char* d = static_cast<char*>(m_.mem.Get(elems * 2));
+      m.w = d;
+      for (const auto& nm : names) {
+        const auto& t = ck_.Get(nm + ".weight");
+        Copy(t.data, t.bytes, d);
+        d += t.bytes;
+      }
+      return m;
+    }
+    // Gather the BF16 rows of every part as one row index space.
+    std::vector<const std::uint16_t*> rows(n);
+    std::vector<const float*> qscale(n, nullptr);
+    std::vector<std::vector<float>> scales;
+    int r = 0;
+    for (const auto& nm : names) {
+      const auto& t = ck_.Get(nm + ".weight");
+      const auto* base = reinterpret_cast<const std::uint16_t*>(t.data);
+      const float* qs = nullptr;
+      if (fmt == Fmt::kFp8) {
+        const auto& s = ck_.Get(nm + ".qscale_weight");
+        if (s.dtype != D::kF32 || s.shape.size() != 2 || s.shape[0] != t.shape[0] ||
+            s.shape[1] != static_cast<std::uint64_t>(k / 32))
+          throw std::runtime_error(nm + ": expected a 1x32 F32 qscale_weight");
+        qs = reinterpret_cast<const float*>(s.data);
+      }
+      for (std::uint64_t i = 0; i < t.shape[0]; ++i, ++r) {
+        rows[r] = base + i * k;
+        if (qs) qscale[r] = qs + i * (k / 32);
+      }
+    }
+    const int groups = k / 32;
+    std::vector<std::uint8_t> q(elems);
+    if (fmt == Fmt::kQ8) {
+      std::vector<std::uint16_t> d(static_cast<std::size_t>(n) * groups);
+      ParallelFor(n, [&](std::size_t i) {
+        for (int g = 0; g < groups; ++g) {
+          float x[32], amax = 0.0f;
+          for (int j = 0; j < 32; ++j) {
+            x[j] = Bf16ToF32(rows[i][g * 32 + j]);
+            amax = std::max(amax, std::fabs(x[j]));
+          }
+          const std::uint16_t hb = HalfBits(amax / 127.0f);
+          const float dv = HalfValue(hb);
+          const float id = dv != 0.0f ? 1.0f / dv : 0.0f;
+          d[i * groups + g] = hb;
+          for (int j = 0; j < 32; ++j) {
+            const float v = std::clamp(std::round(x[j] * id), -127.0f, 127.0f);
+            q[i * k + g * 32 + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(v));
+          }
+        }
+      });
+      m.w = Upload(q.data(), q.size());
+      m.s = Upload(d.data(), d.size() * 2);
+      return m;
+    }
+    if (fmt == Fmt::kFp8) {
+      std::vector<std::uint8_t> e(static_cast<std::size_t>(n) * groups);
+      std::atomic<std::size_t> inexact{0};
+      ParallelFor(n, [&](std::size_t i) {
+        std::size_t bad = 0;
+        for (int g = 0; g < groups; ++g) {
+          const float s = qscale[i][g];
+          std::uint32_t sb;
+          std::memcpy(&sb, &s, 4);
+          if ((sb & 0x807FFFFFu) != 0 || sb == 0) throw std::runtime_error("qscale_weight is not a power of two");
+          e[i * groups + g] = static_cast<std::uint8_t>(sb >> 23);
+          for (int j = 0; j < 32; ++j) {
+            const float w = Bf16ToF32(rows[i][g * 32 + j]);
+            const float r2 = RoundE4m3(std::clamp(w / s, -448.0f, 448.0f));
+            const std::uint8_t c = EncodeE4m3(r2);
+            if (DecodeE4m3(c) * s != w) ++bad;
+            q[i * k + g * 32 + j] = c;
+          }
+        }
+        inexact += bad;
+      });
+      m_.fp8_inexact += inexact;
+      m.w = Upload(q.data(), q.size());
+      m.s = Upload(e.data(), e.size());
+      return m;
+    }
+    throw std::logic_error("Matrix: format");
+  }
+
+  // The experts of one MoE layer as MXFP4 stacks [512][n][k/2] and scales [512][n][k/32].
+  Mat Experts(const std::string& prefix, const char* which, int count) {
+    const auto& t0 = ck_.Get(prefix + ".0." + which + ".weight");
+    const auto& s0 = ck_.Get(prefix + ".0." + which + ".weight_scale");
+    Mat m;
+    m.fmt = Fmt::kFp4;
+    m.n = static_cast<int>(t0.shape[0]);
+    m.k = static_cast<int>(t0.shape[1] * 2);
+    m.experts = count;
+    m.w_stride = t0.bytes;
+    m.s_stride = s0.bytes;
+    char* w = static_cast<char*>(m_.mem.Get(t0.bytes * count));
+    char* s = static_cast<char*>(m_.mem.Get(s0.bytes * count));
+    m.w = w;
+    m.s = s;
+    for (int e = 0; e < count; ++e) {
+      const auto& t = ck_.Get(prefix + "." + std::to_string(e) + "." + which + ".weight");
+      const auto& sc = ck_.Get(prefix + "." + std::to_string(e) + "." + which + ".weight_scale");
+      if (t.bytes != t0.bytes || sc.bytes != s0.bytes || t.dtype != D::kU8 || sc.dtype != D::kU8)
+        throw std::runtime_error(prefix + ": expert shapes differ");
+      Copy(t.data, t.bytes, w + e * t0.bytes);
+      Copy(sc.data, sc.bytes, s + e * s0.bytes);
+    }
+    return m;
+  }
+
+  ConnW Conn(const std::string& p, const std::string& reader, const std::string& norm, int streams,
+             float max_forget) {
+    ConnW c;
+    std::vector<float> rf(streams), ret(streams), wr(streams);
+    for (int i = 0; i < streams; ++i) {
+      rf[i] = Bf16ToF32(F32ToBf16(Sigmoid(ck_.ScalarF32(p + reader + ".reader.read_logit", i))));
+      wr[i] = Sigmoid(ck_.ScalarF32(p + reader + ".writer.write_logit", i)) * 2.0f;
+      ret[i] = 1.0f - max_forget * Sigmoid(-ck_.ScalarF32(p + reader + ".writer.discount.retention_logit", i));
+    }
+    c.rf = Floats(rf);
+    c.ret = Floats(ret);
+    c.wr = Floats(wr);
+    c.norm = Bf16(p + norm);
+    return c;
+  }
+
+ private:
+  void* Upload(const void* host, std::size_t bytes) {
+    void* d = m_.mem.Get(bytes);
+    Check(hipMemcpy(d, host, bytes, hipMemcpyHostToDevice), "hipMemcpy");
+    return d;
+  }
+  const Checkpoint& ck_;
+  Model& m_;
+  std::unique_ptr<gufo::hip::WeightUpload> up_;
+};
+
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------ engine
+
+Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
+  std::string error;
+  auto cfg = LoadConfig(model_dir, &error);
+  if (!cfg) throw std::runtime_error(error);
+  cfg_ = *cfg;
+  Check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "hipStreamCreate");
+  const auto t0 = std::chrono::steady_clock::now();
+  Checkpoint ck(model_dir);
+  m_ = std::make_unique<Model>();
+  Loader L(ck, *m_);
+  const Config& c = cfg_;
+  const Fmt gdp_fmt = opt.gdp_bf16 ? Fmt::kBf16 : Fmt::kQ8;
+  for (const Block& b : c.blocks) {
+    BlockW w;
+    const std::string pm = "layers." + std::to_string(b.mixer_index) + ".";
+    w.attn = L.Conn(pm, "attention_connection", "attention_norm.weight", c.streams, c.max_forget);
+    const std::string a = pm + "attention.";
+    if (b.mixer == Mixer::kGdp) {
+      w.gdp.qkvz = L.Matrix({a + "wq", a + "wk", a + "wv", a + "wo_gate"}, gdp_fmt);
+      w.gdp.db = L.Matrix({a + "w_decay", a + "w_beta"}, Fmt::kBf16);
+      w.gdp.wo = L.Matrix({a + "wo"}, gdp_fmt);
+      std::vector<float> conv;
+      for (const char* nm : {"q_conv1d", "k_conv1d", "v_conv1d"}) {
+        auto v = ck.F32(a + nm + ".weight");
+        conv.insert(conv.end(), v.begin(), v.end());
+      }
+      w.gdp.conv = L.Floats(conv);
+      auto A = ck.F32(a + "decay.A_log");
+      for (auto& x : A) x = -std::exp(x);
+      w.gdp.nexpA = L.Floats(A);
+      w.gdp.dtb = L.F32(a + "decay.dt_bias");
+      w.gdp.onorm = L.F32(a + "o_norm.weight");
+    } else {
+      w.dsa.qkv = L.Matrix({a + "wq", a + "wk", a + "wv"}, Fmt::kFp8);
+      w.dsa.wo = L.Matrix({a + "wo"}, Fmt::kFp8);
+      w.dsa.wqb = L.Matrix({a + "indexer.wq_b"}, Fmt::kFp8);
+      w.dsa.kwp = L.Matrix({a + "indexer.wk", a + "indexer.weights_proj"}, Fmt::kBf16);
+      w.dsa.qn_w = L.Bf16(a + "indexer.q_input_norm.weight");
+      w.dsa.qn_b = L.Bf16(a + "indexer.q_input_norm.bias");
+      w.dsa.kn_w = L.Bf16(a + "indexer.k_norm.weight");
+      w.dsa.kn_b = L.Bf16(a + "indexer.k_norm.bias");
+    }
+    if (b.ffn != Ffn::kNone) {
+      const std::string pf = "layers." + std::to_string(b.ffn_index) + ".";
+      w.ffn = L.Conn(pf, "ffn_connection", "ffn_norm.weight", c.streams, c.max_forget);
+      if (b.ffn == Ffn::kDense) {
+        w.dense.w1 = L.Matrix({pf + "ffn.ffn.w1"}, Fmt::kFp8);
+        w.dense.w2 = L.Matrix({pf + "ffn.ffn.w2"}, Fmt::kFp8);
+      } else {
+        std::vector<float> rf(c.streams);
+        for (int i = 0; i < c.streams; ++i)
+          rf[i] = Bf16ToF32(F32ToBf16(Sigmoid(ck.ScalarF32(pf + "shortcut_moe_reader.read_logit", i))));
+        w.sc_rf = L.Floats(rf);
+        w.sc_norm = L.Bf16(pf + "shortcut_moe_pre_norm.weight");
+        w.moe.gate = L.Matrix({pf + "gate"}, Fmt::kBf16);
+        w.moe.bias = L.F32(pf + "router_biases");
+        w.moe.down = L.Matrix({pf + "routed_expert_down_proj"}, Fmt::kQ8);
+        w.moe.up = L.Matrix({pf + "routed_expert_up_proj"}, Fmt::kQ8);
+        w.moe.rnorm = L.Bf16(pf + "routed_expert_norm.weight");
+        w.moe.e1 = L.Experts(pf + "experts", "w1", c.n_experts);
+        w.moe.e2 = L.Experts(pf + "experts", "w2", c.n_experts);
+        w.moe.shared.w1 = L.Matrix({pf + "shared_experts.w1"}, Fmt::kFp8);
+        w.moe.shared.w2 = L.Matrix({pf + "shared_experts.w2"}, Fmt::kFp8);
+      }
+    }
+    m_->blocks.push_back(w);
+    if (opt.verbose) {
+      std::fprintf(stderr, "\rnemochonk: loaded block %zu/%zu (%.1f GB)", m_->blocks.size(), c.blocks.size(),
+                   static_cast<double>(m_->mem.Bytes()) / 1e9);
+      std::fflush(stderr);
+    }
+  }
+  m_->emb = L.Bf16("tok_embeddings.weight");
+  m_->head = L.Matrix({"output"}, opt.head_bf16 ? Fmt::kBf16 : Fmt::kQ8);
+  {
+    std::vector<float> rf(c.streams);
+    for (int i = 0; i < c.streams; ++i)
+      rf[i] = Bf16ToF32(F32ToBf16(Sigmoid(ck.ScalarF32("wide_residual_readout.read_logit", i))));
+    m_->ro_rf = L.Floats(rf);
+  }
+  m_->final_norm = L.Bf16("norm.weight");
+  L.Finish();
+  Check(hipDeviceSynchronize(), "load");
+  if (opt.verbose)
+    std::fprintf(stderr, "\nnemochonk: %.2f GB of weights in %.1f s; MXFP8 conversion inexact elements: %zu\n",
+                 static_cast<double>(m_->mem.Bytes()) / 1e9,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m_->fp8_inexact);
+}
+
+Engine::~Engine() {
+  if (stream_) (void)hipStreamDestroy(stream_);
+}
+
+std::size_t Engine::WeightBytes() const { return m_->mem.Bytes(); }
+
+std::unique_ptr<Session> Engine::NewSession(int capacity) {
+  const Config& c = cfg_;
+  auto s = std::make_unique<Session>();
+  s->capacity = capacity;
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  for (int i = 0; i < c.n_gdp; ++i) {
+    s->ssm.push_back(static_cast<float*>(s->mem.Get(sizeof(float) * c.gdp_heads * c.gdp_v * c.gdp_k)));
+    s->conv.push_back(static_cast<bf16*>(s->mem.Get(2 * static_cast<std::size_t>(c.gdp_conv - 1) * C)));
+  }
+  const std::size_t cap = static_cast<std::size_t>(capacity);
+  for (int i = 0; i < c.n_dsa; ++i) {
+    s->kc.push_back(static_cast<std::uint8_t*>(s->mem.Get(cap * c.head_dim)));
+    s->vc.push_back(static_cast<std::uint8_t*>(s->mem.Get(cap * c.head_dim)));
+    s->ic.push_back(static_cast<std::uint8_t*>(s->mem.Get(cap * c.idx_dim)));
+    s->ks.push_back(static_cast<float*>(s->mem.Get(cap * 4 * (c.head_dim / 128))));
+    s->vs.push_back(static_cast<float*>(s->mem.Get(cap * 4 * (c.head_dim / 128))));
+    s->is.push_back(static_cast<float*>(s->mem.Get(cap * 4)));
+  }
+  return s;
+}
+
+namespace {
+constexpr int kChunk = 8;
+
+struct Scratch {
+  DeviceAlloc mem;
+  bf16 *S, *A, *R, *F, *P, *DB, *Y, *O, *G, *M, *U, *H, *QKV, *LNA, *QI, *KW, *KI, *AO, *Z, *EH, *EO, *EY, *RT, *SH,
+      *SO, *HF;
+  float *LG, *WTS, *Q8, *WEFF, *SC, *PART, *LOGITS;
+  std::int32_t *IDS, *SEL, *TOK, *ARG;
+  std::uint32_t* TKS;
+  int capacity = 0;
+};
+
+Scratch* GetScratch(const Config& c, int capacity) {
+  static thread_local std::unique_ptr<Scratch> s;
+  if (s && s->capacity >= capacity) return s.get();
+  s = std::make_unique<Scratch>();
+  s->capacity = capacity;
+  const std::size_t T = kChunk, D = c.dim;
+  auto b = [&](std::size_t n) { return static_cast<bf16*>(s->mem.Get(n * 2)); };
+  auto f = [&](std::size_t n) { return static_cast<float*>(s->mem.Get(n * 4)); };
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  const std::size_t P = C + c.gdp_heads * c.gdp_v;
+  const std::size_t slots = T * c.top_k;
+  s->S = b(T * c.streams * D);
+  s->A = b(T * D), s->R = b(T * D), s->F = b(T * D), s->M = b(T * D), s->U = b(T * D), s->RT = b(T * D);
+  s->SO = b(T * D), s->HF = b(T * D);
+  s->P = b(T * P), s->DB = b(T * 128), s->Y = b(T * C), s->O = b(T * c.gdp_heads * c.gdp_v);
+  s->G = b(T * c.gdp_heads * c.gdp_v);
+  s->H = b(T * c.hidden);
+  s->QKV = b(T * (c.n_heads * c.head_dim + 2 * c.head_dim)), s->LNA = b(T * D);
+  s->QI = b(T * c.idx_heads * c.idx_dim), s->KW = b(T * (c.idx_dim + c.idx_heads)), s->KI = b(T * c.idx_dim);
+  s->AO = b(T * c.n_heads * c.head_dim);
+  s->Z = b(T * c.latent), s->EH = b(slots * c.expert_hidden), s->EO = b(slots * c.latent), s->EY = b(T * c.latent);
+  s->SH = b(T * c.expert_hidden);
+  s->LG = f(T * c.n_experts), s->WTS = f(slots);
+  s->Q8 = f(T * c.idx_heads * c.idx_dim), s->WEFF = f(T * c.idx_heads);
+  s->SC = f(capacity);
+  s->PART = f(gpu::AttentionScratchFloats(std::max(capacity, c.idx_topk), c.n_heads, c.head_dim));
+  s->LOGITS = f(c.vocab);
+  s->IDS = static_cast<std::int32_t*>(s->mem.Get(slots * 4));
+  s->SEL = static_cast<std::int32_t*>(s->mem.Get(c.idx_topk * 4));
+  s->TOK = static_cast<std::int32_t*>(s->mem.Get(T * 4));
+  s->ARG = static_cast<std::int32_t*>(s->mem.Get(4));
+  s->TKS = static_cast<std::uint32_t*>(s->mem.Get(4096));
+  return s.get();
+}
+}  // namespace
+
+void Engine::Forward(Session& s, const std::vector<std::int32_t>& tokens, std::vector<float>* logits,
+                     const std::function<void(const BlockDump&)>& dump) {
+  if (s.pos + static_cast<int>(tokens.size()) > s.capacity) throw std::runtime_error("session capacity exceeded");
+  for (std::size_t i = 0; i < tokens.size(); i += kChunk) {
+    const int T = static_cast<int>(std::min<std::size_t>(kChunk, tokens.size() - i));
+    const bool last = i + T == tokens.size();
+    Chunk(s, tokens.data() + i, T, last && logits, dump);
+  }
+  if (logits) {
+    Scratch* x = GetScratch(cfg_, s.capacity);
+    logits->resize(cfg_.vocab);
+    Check(hipMemcpyAsync(logits->data(), x->LOGITS, cfg_.vocab * 4, hipMemcpyDeviceToHost, stream_), "logits");
+    Check(hipStreamSynchronize(stream_), "sync");
+  }
+}
+
+std::int32_t Engine::Greedy(const std::vector<float>& logits) const {
+  return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
+void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logits,
+                   const std::function<void(const BlockDump&)>& dump) {
+  const Config& c = cfg_;
+  Scratch* x = GetScratch(c, s.capacity);
+  hipStream_t st = stream_;
+  const int Dm = c.dim, NS = c.streams;
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  const int P = C + c.gdp_heads * c.gdp_v;
+  const int QKVW = c.n_heads * c.head_dim + 2 * c.head_dim;
+  const int pos0 = s.pos;
+  Check(hipMemcpyAsync(x->TOK, tokens, T * 4, hipMemcpyHostToDevice, st), "tokens");
+  gpu::Embed(m_->emb, x->TOK, T, NS, Dm, x->S, st);
+
+  auto gemv = [&](const Mat& m, const bf16* in, int ldx, void* out, int ldo, gpu::Epi epi, bool aq) {
+    gpu::GemvArgs g;
+    g.m = m;
+    g.x = in;
+    g.ldx = ldx;
+    g.out = out;
+    g.ldo = ldo;
+    g.tokens = T;
+    g.epi = epi;
+    g.act_quant = aq;
+    gpu::Gemv(g, st);
+  };
+
+  for (std::size_t bi = 0; bi < c.blocks.size(); ++bi) {
+    const Block& b = c.blocks[bi];
+    const BlockW& w = m_->blocks[bi];
+    gpu::WideRead(x->S, T, NS, Dm, w.attn.rf, w.attn.norm, c.norm_eps, x->A, st);
+    if (b.ffn == Ffn::kMoe) gpu::WideRead(x->S, T, NS, Dm, w.sc_rf, w.sc_norm, c.norm_eps, x->R, st);
+    if (b.mixer == Mixer::kGdp) {
+      const int slot = b.gdp_slot;
+      gemv(w.gdp.qkvz, x->A, Dm, x->P, P, gpu::Epi::kBf16, false);
+      gemv(w.gdp.db, x->A, Dm, x->DB, w.gdp.db.n, gpu::Epi::kBf16, false);
+      gpu::GdpConv(x->P, P, T, C, w.gdp.conv, s.conv[slot], x->Y, st);
+      gpu::GdpArgs ga{x->Y,       x->DB,       w.gdp.db.n, w.gdp.nexpA, w.gdp.dtb,  s.ssm[slot],
+                      x->O,       T,           c.gdp_heads, c.gdp_k,    c.gdp_v,    c.gdp_updates,
+                      1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
+      gpu::GdpRecurrence(ga, st);
+      gpu::GdpGateNorm(x->O, x->P + C, P, T, c.gdp_heads, c.gdp_v, w.gdp.onorm, c.norm_eps, x->G, st);
+      gemv(w.gdp.wo, x->G, c.gdp_heads * c.gdp_v, x->M, Dm, gpu::Epi::kBf16, false);
+      if (const char* dbg = std::getenv("NEMOCHONK_DEBUG_DIR"); dbg && bi == 0 && pos0 == 0) {
+        Check(hipStreamSynchronize(st), "debug");
+        auto save = [&](const char* name, const void* dev, std::size_t bytes) {
+          std::vector<char> h(bytes);
+          Check(hipMemcpy(h.data(), dev, bytes, hipMemcpyDeviceToHost), "debug");
+          std::FILE* f = std::fopen((std::string(dbg) + "/" + name).c_str(), "wb");
+          std::fwrite(h.data(), 1, bytes, f);
+          std::fclose(f);
+        };
+        save("A.bin", x->A, std::size_t(T) * Dm * 2);
+        save("P.bin", x->P, std::size_t(T) * P * 2);
+        save("DB.bin", x->DB, std::size_t(T) * w.gdp.db.n * 2);
+        save("Y.bin", x->Y, std::size_t(T) * C * 2);
+        save("O.bin", x->O, std::size_t(T) * c.gdp_heads * c.gdp_v * 2);
+        save("G.bin", x->G, std::size_t(T) * c.gdp_heads * c.gdp_v * 2);
+      }
+    } else {
+      const int slot = b.dsa_slot;
+      const int qd = c.n_heads * c.head_dim;
+      gemv(w.dsa.qkv, x->A, Dm, x->QKV, QKVW, gpu::Epi::kBf16, true);
+      gpu::KvStore(x->QKV + qd, QKVW, T, c.head_dim, s.kc[slot], s.ks[slot], pos0, st);
+      gpu::KvStore(x->QKV + qd + c.head_dim, QKVW, T, c.head_dim, s.vc[slot], s.vs[slot], pos0, st);
+      gpu::LayerNorm(x->A, Dm, T, Dm, w.dsa.qn_w, w.dsa.qn_b, c.idx_eps, x->LNA, Dm, st);
+      gemv(w.dsa.wqb, x->LNA, Dm, x->QI, c.idx_heads * c.idx_dim, gpu::Epi::kBf16, true);
+      const int kw = c.idx_dim + c.idx_heads;
+      gemv(w.dsa.kwp, x->A, Dm, x->KW, kw, gpu::Epi::kBf16, false);
+      gpu::LayerNorm(x->KW, kw, T, c.idx_dim, w.dsa.kn_w, w.dsa.kn_b, c.idx_eps, x->KI, c.idx_dim, st);
+      gpu::IndexerKeyStore(x->KI, c.idx_dim, T, c.idx_dim, s.ic[slot], s.is[slot], pos0, st);
+      const float wscale = 1.0f / std::sqrt(static_cast<float>(c.idx_dim)) / std::sqrt(static_cast<float>(c.idx_heads));
+      gpu::IndexerQuery(x->QI, c.idx_heads * c.idx_dim, x->KW + c.idx_dim, kw, T, c.idx_heads, c.idx_dim, wscale,
+                        x->Q8, x->WEFF, st);
+      for (int t = 0; t < T; ++t) {
+        const int ctx = pos0 + t + 1;
+        gpu::AttnArgs aa{};
+        aa.q = x->QKV + static_cast<std::size_t>(t) * QKVW;
+        aa.H = c.n_heads;
+        aa.D = c.head_dim;
+        aa.kc = s.kc[slot];
+        aa.ks = s.ks[slot];
+        aa.vc = s.vc[slot];
+        aa.vs = s.vs[slot];
+        aa.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+        aa.partial = x->PART;
+        aa.out = x->AO + static_cast<std::size_t>(t) * qd;
+        if (ctx > c.idx_topk) {
+          gpu::IndexerScores(x->Q8 + static_cast<std::size_t>(t) * c.idx_heads * c.idx_dim,
+                             x->WEFF + t * c.idx_heads, c.idx_heads, c.idx_dim, s.ic[slot], s.is[slot], ctx, x->SC,
+                             st);
+          gpu::TopK(x->SC, ctx, c.idx_topk, x->SEL, x->TKS, st);
+          aa.sel = x->SEL;
+          aa.count = c.idx_topk;
+        } else {
+          aa.sel = nullptr;
+          aa.count = ctx;
+        }
+        gpu::SparseAttention(aa, st);
+      }
+      gemv(w.dsa.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
+    }
+    gpu::WideWrite(x->S, T, NS, Dm, x->M, nullptr, w.attn.ret, w.attn.wr, st);
+
+    if (b.ffn == Ffn::kDense) {
+      gpu::WideRead(x->S, T, NS, Dm, w.ffn.rf, w.ffn.norm, c.norm_eps, x->F, st);
+      gemv(w.dense.w1, x->F, Dm, x->H, c.hidden, gpu::Epi::kRelu2Dense, true);
+      gemv(w.dense.w2, x->H, c.hidden, x->U, Dm, gpu::Epi::kBf16, true);
+      gpu::WideWrite(x->S, T, NS, Dm, x->U, nullptr, w.ffn.ret, w.ffn.wr, st);
+    } else if (b.ffn == Ffn::kMoe) {
+      gpu::WideRead(x->S, T, NS, Dm, w.ffn.rf, w.ffn.norm, c.norm_eps, x->F, st);
+      gemv(w.moe.gate, x->R, Dm, x->LG, c.n_experts, gpu::Epi::kF32, false);
+      gpu::Router(x->LG, T, c.n_experts, w.moe.bias, c.top_k, c.routed_scale, x->IDS, x->WTS, st);
+      gemv(w.moe.down, x->R, Dm, x->Z, c.latent, gpu::Epi::kBf16, false);
+      gpu::GemvArgs g;
+      g.m = w.moe.e1;
+      g.x = x->Z;
+      g.ldx = c.latent;
+      g.out = x->EH;
+      g.ldo = c.expert_hidden;
+      g.ids = x->IDS;
+      g.slots = T * c.top_k;
+      g.x_div = c.top_k;
+      g.act_quant = true;
+      g.epi = gpu::Epi::kRelu2Expert;
+      gpu::Gemv(g, st);
+      g.m = w.moe.e2;
+      g.x = x->EH;
+      g.ldx = c.expert_hidden;
+      g.out = x->EO;
+      g.ldo = c.latent;
+      g.x_div = 1;
+      g.epi = gpu::Epi::kBf16;
+      gpu::Gemv(g, st);
+      gpu::ExpertCombine(x->EO, x->IDS, x->WTS, T, c.top_k, c.latent, w.moe.rnorm, c.norm_eps, x->EY, st);
+      gemv(w.moe.up, x->EY, c.latent, x->RT, Dm, gpu::Epi::kBf16, false);
+      gemv(w.moe.shared.w1, x->F, Dm, x->SH, c.expert_hidden, gpu::Epi::kRelu2Dense, true);
+      gemv(w.moe.shared.w2, x->SH, c.expert_hidden, x->SO, Dm, gpu::Epi::kBf16, true);
+      gpu::WideWrite(x->S, T, NS, Dm, x->RT, x->SO, w.ffn.ret, w.ffn.wr, st);
+    }
+    if (dump) {
+      BlockDump d;
+      d.block = static_cast<int>(bi);
+      d.mixer_out.resize(static_cast<std::size_t>(T) * Dm);
+      d.streams.resize(static_cast<std::size_t>(T) * NS * Dm);
+      Check(hipMemcpyAsync(d.mixer_out.data(), x->M, d.mixer_out.size() * 2, hipMemcpyDeviceToHost, st), "dump");
+      Check(hipMemcpyAsync(d.streams.data(), x->S, d.streams.size() * 2, hipMemcpyDeviceToHost, st), "dump");
+      if (b.ffn == Ffn::kMoe) {
+        d.moe_ids.resize(static_cast<std::size_t>(T) * c.top_k);
+        Check(hipMemcpyAsync(d.moe_ids.data(), x->IDS, d.moe_ids.size() * 4, hipMemcpyDeviceToHost, st), "dump");
+      }
+      Check(hipStreamSynchronize(st), "dump");
+      dump(d);
+    }
+  }
+  if (want_logits) {
+    gpu::WideRead(x->S, T, NS, Dm, m_->ro_rf, m_->final_norm, c.norm_eps, x->HF, st);
+    gpu::GemvArgs g;
+    g.m = m_->head;
+    g.x = x->HF + static_cast<std::size_t>(T - 1) * Dm;
+    g.ldx = Dm;
+    g.out = x->LOGITS;
+    g.ldo = c.vocab;
+    g.tokens = 1;
+    g.epi = gpu::Epi::kF32;
+    gpu::Gemv(g, st);
+  }
+  s.pos += T;
+}
+
+}  // namespace nemochonk

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.100",
+  "entry": "nemochonk_register",
+  "registration_target": "gufo_nemochonk",
+  "depends": [],
+  "platforms": ["linux"],
+  "providers": [
+    {
+      "id": "nemochonk",
+      "capability": "text_generation",
+      "keys": ["safetensors:nemochonk"],
+      "model_ids": ["NemoChonk-Nano-95B-A7B-Preview", "nemochonk-nano", "mistral-5-nano"],
+      "target": "gufo_nemochonk_text",
+      "entry": "nemochonk_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_nemochonk": { "requires": [] },
+    "gufo_nemochonk_text": { "requires": ["hip"] },
+    "nemochonk_format_test": { "requires": ["testing"], "role": "test" }
+  },
+  "licenses": ["LICENSE"]
+}

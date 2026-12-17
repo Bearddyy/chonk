@@ -1,0 +1,70 @@
+# NemoChonk Nano → gufo port: working notes
+
+Read this first in a new session. The task brief (stages 0–10, rules) came from the user on 2026-12-17.
+Stop points that need the user's OK: after stage 0 and after stage 2.
+
+## Layout
+- `~/repos/chonk/ext/` — upstream clones, read only, gitignored:
+  - `gufo` @ 4b866ba6 (version.txt 0.43.0)
+  - `Mistral5-NemoChonk-Preview` @ 16916ca (the vLLM reference)
+  - `lfm3-gufo-extension` @ 53d9249 (example extension)
+  - `toolboxes` (gufo container images and host guide), shallow clone
+- `~/repos/chonk/hf/` — HF metadata only (README, params.json, index.json, LICENSE), gitignored.
+  HF revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 (lastModified 2026-12-17T16:29Z).
+- Secondary reference (read only, never build or run): llama.cpp branch `xsn/nemochonk`
+  (14e7c7adc, 2026-12-17), fetched as `origin/xsn/nemochonk` in `~/repos/llama.cpp`.
+  Model file: `src/models/nemochonk.cpp`. Read it with `git show origin/xsn/nemochonk:<path>`.
+
+## Box state
+- llama-swap is a systemd user service (`llama-swap.service`, port 8081). Restart it to unload a
+  resident model: `systemctl --user restart llama-swap.service`. Done 2026-12-17; frees ~99 GB GTT.
+- Other gufo models on this box run from podman images `ghcr.io/gufo-org/toolboxes/gufo-runtime:{0.36.0,0.40.0}`
+  (ROCm 10.1.0 inside). See `~/repos/llama-swap/config.yaml`.
+
+## Stage 0 survey (2026-12-17)
+| Item | Found | Needed | Status |
+|---|---|---|---|
+| Kernel | 7.1.8-1-cachyos | ≥ 6.18.4 | OK |
+| linux-firmware | 20260622 (+ linux-firmware-amdgpu 20260622) | ≥ 20260110, not 20251125 | OK |
+| BIOS GPU reserve | mem_info_vram_total = 512 MiB | 512 MiB | OK |
+| GTT | 110.0 GiB (from `/etc/modprobe.d/ttm.conf: ttm pages_limit=28835840`; no amdgpu.gttsize) | amdgpu.gttsize=123835 ttm.pages_limit=31701760 (MemTotal 131001828 kB = 127931 MiB) | CHANGE |
+| Memlock | `ulimit -l` 8192 KiB; systemd user DefaultLimitMEMLOCK=8 MiB; only @realtime unlimited | unlimited | CHANGE |
+| ROCm (host) | pacman says 7.2.4, but `/opt/rocm` is gone (`pacman -Qk rocm-llvm`: 8015/8028 files missing). A 7.2.4 copy is at `~/opt/rocm` (used by libosmos) | gufo pins ROCm 10.1.0 (Nix / containers) | build in a container |
+| Nix / jj / rust | not installed | Nix is gufo's build path | use the gufo-dev image instead |
+| Free disk | 362 GB on /home | ~63 GB checkpoint + ~60 GB converted cache | OK |
+| Power | platform_profile=performance; tuned daemon not running (preset accelerator-performance); dpm auto | toolboxes guide suggests tuned throughput-performance | optional |
+| IOMMU | enabled (ivhd0) | leave as is | OK |
+| NPU | accel0 opens via XRT, fw 1.1.2.65 | not needed | OK |
+| Bootloader | limine (`/etc/default/limine`, `KERNEL_CMDLINE[default]+=`) | | |
+
+`gufo diagnose` (runtime 0.40.0 container): all PASS except the GTT WARN with the same recommended values.
+
+### Proposed host changes (each needs the user's OK / sudo)
+1. Kernel params, add to `/etc/default/limine` KERNEL_CMDLINE: `amdgpu.gttsize=123835 ttm.pages_limit=31701760`,
+   and update or remove `/etc/modprobe.d/ttm.conf` so it doesn't conflict (currently pages_limit=28835840); then
+   `sudo limine-update` (CachyOS) and reboot.
+2. `/etc/security/limits.d/99-gufo.conf`: `dan soft memlock unlimited` / `dan hard memlock unlimited`
+   (and `LimitMEMLOCK=infinity` on the eventual systemd user service). Log out/in or reboot.
+3. Optional: `sudo systemctl enable --now tuned && sudo tuned-adm profile throughput-performance`.
+4. Build toolchain: pull `ghcr.io/gufo-org/toolboxes/gufo-dev:edge` (6.6 GB compressed; >5 GB so ask), which
+   has the pinned ROCm 10.1 / GCC toolchain, and build gufo + the extension inside it with podman. No sudo.
+   Alternative: install Nix (needs sudo).
+5. Checkpoint download: 63.29 GB (4 shards 20.0+20.0+20.0+3.3 GB, tekken.json 33.5 MB). Ask before.
+   Stage 2 design can proceed from safetensors headers via HTTP range requests without downloading.
+
+## Model facts so far (params.json)
+- dim 3072, 72 sublayers, pattern `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
+  (M=GDP ×32, E=MoE ×28, *=DSA attention ×8, -=dense FFN ×4). Matches the brief.
+- Attention: 16 q heads × 256, 1 kv head, NoPE. DSA indexer 4 heads × 128, topk 2048, fp8 indexer, fp8 kv cache.
+  `dsa.sharing` string has "full" at some positions: need to read what it means in the reference.
+- MoE: 512 experts, top 10 + 1 shared, latent 768 (latent RMSNorm), hidden 4096, routed_scale 3.16,
+  NORMALIZED_SIGMOID, bias in score space, `shortcut_moe_pos1: true` (read reference), experts MXFP4 packed.
+- Non-expert weights: fp8_e4m3, block 1×32, UE8M0 scales (MXFP8): use as is for the 8-bit path.
+- GDP: 24 qk / 24 v heads, qk 128, v 64, conv 4, output_gate mamba2, decay softplus, 3 Householder updates.
+- Wide residual: 3 streams, write_init 0.01, retention init 0.999, max_forget 0.1.
+- squared_relu with tanh clamp 16; unembedding logits in fp32; vocab 262144; untied embeddings.
+- MTP: 1 layer, depth 3, MoE, DSA (not fp8 kv), target_activation_layers -1.
+
+## Next step
+Waiting for the user's OK on the stage 0 changes. Then stage 1 (host changes, build gufo in gufo-dev, diagnose,
+optionally one official model speed check), then stage 2 DESIGN.md (stop for OK).

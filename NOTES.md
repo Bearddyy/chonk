@@ -152,8 +152,27 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   greedy output exactly** (`...[/THINK]JESH96</s>`), so DSA top-k past 2048 works on GPU.
   Q8_0: prefill 72.1 s (41.5 tok/s), decode 23.26 tok/s. BF16 GDP/head: prefill 74.9 s, decode 18.88 tok/s.
 
+## Stage 6 start: gufo runner (2026-12-17)
+- `nemochonk/src/runner.cpp` (TextModelRunner), `continuation.cpp` (component cache adapter, adapted from LFM3:
+  private GDP state + frontier streams, DSA K/V/indexer codes and scales as append rows), `tool_dialect.cpp` +
+  `tool_scan.hpp` (vendored loom JSON-call scanner). Engine gained a frontier (last token's streams), lazy
+  `ReadLogits`, `Reset`, restore hooks; every Forward synchronises so the cache can copy on its own streams.
+- Reasoning: v15 `[THINK]..[/THINK]` opened by the model -> `InitialOutputState::kAuto` (kContent leaves it in content).
+  Effort: minimal/low->low, medium/high->high, xhigh/max->max; reasoning off -> low (v15 has no off).
+- Tool calls: the host requires a '<' in call markers and a non-empty close literal. [TOOL_CALLS] is spelled
+  `<[TOOL_CALLS]>`; while a call is open, `<SPECIAL_999>` (spelled `</s>`) takes EOS's logit and `<SPECIAL_998>`
+  (`</s><[TOOL_CALLS]>`) takes [TOOL_CALLS]'s, originals masked; Advance feeds the original ids, so the model sees
+  Mistral's sequence and the distribution is unchanged.
+- Default context 256K when `-c` is not given (DSA rows ~5.3 KB/token/session). `NEMOCHONK_BF16=1` = BF16 GDP + head
+  (temporary switch until the quality comparison sets the default).
+- `ref/api_test.py` against `gufo serve llm -m /work/weights -c 16384 -i 127.0.0.1 -p 8080 -j 1` (inside the container),
+  BF16 mode, greedy: **5/5** (primes low/high -> "25" with reasoning split; get_weather call {"city":"Paris","unit":"c"};
+  tool result -> "It's currently 17°C and rainy in Paris"; streaming). API decode 19.3 tok/s, prefill ~40 tok/s.
+- Format goldens still 250/250 + 14/14 after the changes; probe greedy still 24/24 vs reference (BF16).
+
 ## Next step
 1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from
    amplification); quality metric (KL over positions) for Q8_0 vs BF16 GDP/head.
-2. TextModelRunner (LFM3 pattern) so gufo prompt/chat/serve run; tool dialect + reasoning tags.
+2. Stage 6 rest: cache continuation/rollback/concurrency checks (-j 2), needles 1K/4K (16K/64K need real prefill),
+   effort max, quality report.
 3. Real prefill (GEMM, grouped experts, chunked GDP) before the 16K/64K needle tests.

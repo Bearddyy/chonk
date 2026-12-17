@@ -374,6 +374,8 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
   Check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "hipStreamCreate");
   const auto t0 = std::chrono::steady_clock::now();
   Checkpoint ck(model_dir);
+  identity_ = "checkpoint=" + ck.Identity() + "\ngdp=" + (opt.gdp_bf16 ? "bf16" : "q8_0") +
+              "\nhead=" + (opt.head_bf16 ? "bf16" : "q8_0") + "\n";
   m_ = std::make_unique<Model>();
   Loader L(ck, *m_);
   const Config& c = cfg_;
@@ -479,6 +481,7 @@ std::unique_ptr<Session> Engine::NewSession(int capacity) {
     s->vs.push_back(static_cast<float*>(s->mem.Get(cap * 4 * (c.head_dim / 128))));
     s->is.push_back(static_cast<float*>(s->mem.Get(cap * 4)));
   }
+  s->frontier = static_cast<bf16*>(s->mem.Get(2 * static_cast<std::size_t>(c.streams) * c.dim));
   return s;
 }
 
@@ -533,18 +536,83 @@ Scratch* GetScratch(const Config& c, int capacity) {
 
 void Engine::Forward(Session& s, const std::vector<std::int32_t>& tokens, std::vector<float>* logits,
                      const std::function<void(const BlockDump&)>& dump) {
-  if (s.pos + static_cast<int>(tokens.size()) > s.capacity) throw std::runtime_error("session capacity exceeded");
+  if (logits) logits->resize(cfg_.vocab);
+  Forward(s, std::span<const std::int32_t>(tokens), logits ? logits->data() : nullptr, dump);
+}
+
+void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* logits,
+                     const std::function<void(const BlockDump&)>& dump) {
+  if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
+  if (tokens.empty()) throw std::invalid_argument("nemochonk: empty forward");
+  if (s.pos + tokens.size() > static_cast<std::size_t>(s.capacity))
+    throw std::runtime_error("nemochonk: session capacity exceeded");
+  for (const auto t : tokens)
+    if (t < 0 || t >= cfg_.vocab) throw std::invalid_argument("nemochonk: token id out of range");
+  if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(tokens.size()));
+  // A failure part way leaves state that matches no position.
+  s.coherent = false;
   for (std::size_t i = 0; i < tokens.size(); i += kChunk) {
     const int T = static_cast<int>(std::min<std::size_t>(kChunk, tokens.size() - i));
     const bool last = i + T == tokens.size();
     Chunk(s, tokens.data() + i, T, last && logits, dump);
+    if (last) {
+      Scratch* x = GetScratch(cfg_, s.capacity);
+      const std::size_t row = static_cast<std::size_t>(cfg_.streams) * cfg_.dim;
+      Check(hipMemcpyAsync(s.frontier, x->S + static_cast<std::size_t>(T - 1) * row, row * 2,
+                           hipMemcpyDeviceToDevice, stream_),
+            "frontier");
+    }
   }
   if (logits) {
     Scratch* x = GetScratch(cfg_, s.capacity);
-    logits->resize(cfg_.vocab);
-    Check(hipMemcpyAsync(logits->data(), x->LOGITS, cfg_.vocab * 4, hipMemcpyDeviceToHost, stream_), "logits");
-    Check(hipStreamSynchronize(stream_), "sync");
+    Check(hipMemcpyAsync(logits, x->LOGITS, cfg_.vocab * 4, hipMemcpyDeviceToHost, stream_), "logits");
   }
+  // The cache copies session state on its own streams.
+  Check(hipStreamSynchronize(stream_), "sync");
+  s.coherent = true;
+}
+
+void Engine::ReadLogits(Session& s, float* logits) {
+  if (!s.coherent || s.pos == 0) throw std::logic_error("nemochonk: no frontier to read logits from");
+  const Config& c = cfg_;
+  Scratch* x = GetScratch(c, s.capacity);
+  gpu::WideRead(s.frontier, 1, c.streams, c.dim, m_->ro_rf, m_->final_norm, c.norm_eps, x->HF, stream_);
+  gpu::GemvArgs g;
+  g.m = m_->head;
+  g.x = x->HF;
+  g.ldx = c.dim;
+  g.out = x->LOGITS;
+  g.ldo = c.vocab;
+  g.tokens = 1;
+  g.epi = gpu::Epi::kF32;
+  gpu::Gemv(g, stream_);
+  Check(hipMemcpyAsync(logits, x->LOGITS, c.vocab * 4, hipMemcpyDeviceToHost, stream_), "logits");
+  Check(hipStreamSynchronize(stream_), "sync");
+}
+
+void Engine::Reset(Session& s) {
+  if (s.hooks) s.hooks->BeforeReset();
+  const Config& c = cfg_;
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  for (int i = 0; i < c.n_gdp; ++i) {
+    Check(hipMemsetAsync(s.ssm[i], 0, sizeof(float) * c.gdp_heads * c.gdp_v * c.gdp_k, stream_), "reset");
+    Check(hipMemsetAsync(s.conv[i], 0, 2 * static_cast<std::size_t>(c.gdp_conv - 1) * C, stream_), "reset");
+  }
+  Check(hipMemsetAsync(s.frontier, 0, 2 * static_cast<std::size_t>(c.streams) * c.dim, stream_), "reset");
+  Check(hipStreamSynchronize(stream_), "sync");
+  s.pos = 0;
+  s.coherent = true;
+}
+
+void Engine::BeginRestore(Session& s) {
+  // Device work on this session has finished: every Forward synchronises.
+  s.coherent = false;
+}
+
+void Engine::FinishRestore(Session& s, std::uint32_t pos) {
+  if (pos > static_cast<std::uint32_t>(s.capacity)) throw std::invalid_argument("nemochonk: restore past capacity");
+  s.pos = static_cast<int>(pos);
+  s.coherent = true;
 }
 
 std::int32_t Engine::Greedy(const std::vector<float>& logits) const {
@@ -593,22 +661,6 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       gpu::GdpRecurrence(ga, st);
       gpu::GdpGateNorm(x->O, x->P + C, P, T, c.gdp_heads, c.gdp_v, w.gdp.onorm, c.norm_eps, x->G, st);
       gemv(w.gdp.wo, x->G, c.gdp_heads * c.gdp_v, x->M, Dm, gpu::Epi::kBf16, false);
-      if (const char* dbg = std::getenv("NEMOCHONK_DEBUG_DIR"); dbg && bi == 0 && pos0 == 0) {
-        Check(hipStreamSynchronize(st), "debug");
-        auto save = [&](const char* name, const void* dev, std::size_t bytes) {
-          std::vector<char> h(bytes);
-          Check(hipMemcpy(h.data(), dev, bytes, hipMemcpyDeviceToHost), "debug");
-          std::FILE* f = std::fopen((std::string(dbg) + "/" + name).c_str(), "wb");
-          std::fwrite(h.data(), 1, bytes, f);
-          std::fclose(f);
-        };
-        save("A.bin", x->A, std::size_t(T) * Dm * 2);
-        save("P.bin", x->P, std::size_t(T) * P * 2);
-        save("DB.bin", x->DB, std::size_t(T) * w.gdp.db.n * 2);
-        save("Y.bin", x->Y, std::size_t(T) * C * 2);
-        save("O.bin", x->O, std::size_t(T) * c.gdp_heads * c.gdp_v * 2);
-        save("G.bin", x->G, std::size_t(T) * c.gdp_heads * c.gdp_v * 2);
-      }
     } else {
       const int slot = b.dsa_slot;
       const int qd = c.n_heads * c.head_dim;

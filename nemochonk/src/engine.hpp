@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -43,9 +45,20 @@ class DeviceAlloc {
 
 struct Model;
 
+// Installed by the cache adapter. Called on the host before the session changes; may throw to refuse.
+class SessionHooks {
+ public:
+  virtual ~SessionHooks() = default;
+  virtual void BeforeWrite(std::uint32_t first, std::uint32_t end) = 0;  // rows [first, end) are written
+  virtual void BeforeReset() = 0;
+};
+
 // One sequence's recurrent and attention state.
 struct Session {
   int pos = 0;
+  bool coherent = true;             // false while restoring or after a failed forward
+  SessionHooks* hooks = nullptr;
+  gpu::bf16* frontier = nullptr;    // the last token's residual streams [streams][dim]
   int capacity = 0;
   std::vector<float*> ssm;          // per GDP slot [H][V][K]
   std::vector<gpu::bf16*> conv;     // per GDP slot [3][C]
@@ -72,13 +85,24 @@ class Engine {
   // the last token (vocab floats, host). With dump, calls it after every block of every chunk.
   void Forward(Session& s, const std::vector<std::int32_t>& tokens, std::vector<float>* logits,
                const std::function<void(const BlockDump&)>& dump = {});
+  // Same, from a span; logits (vocab floats, host) may be null. Synchronises before returning.
+  void Forward(Session& s, std::span<const std::int32_t> tokens, float* logits,
+               const std::function<void(const BlockDump&)>& dump = {});
+  // Logits of the token at the frontier (pos - 1), from the saved residual streams.
+  void ReadLogits(Session& s, float* logits);
+  void Reset(Session& s);
+  void BeginRestore(Session& s);
+  void FinishRestore(Session& s, std::uint32_t pos);
   [[nodiscard]] std::int32_t Greedy(const std::vector<float>& logits) const;
   [[nodiscard]] std::size_t WeightBytes() const;
+  // Checkpoint identity and the weight formats: what makes two engines compute the same state.
+  [[nodiscard]] const std::string& Identity() const { return identity_; }
 
  private:
   void Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logits,
              const std::function<void(const BlockDump&)>& dump);
   Config cfg_;
+  std::string identity_;
   std::unique_ptr<Model> m_;
   hipStream_t stream_ = nullptr;
 };

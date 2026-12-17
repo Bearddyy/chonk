@@ -9,6 +9,7 @@ gufo_extension_target(
     src/chat_format.cpp
     src/checkpoint.cpp
     src/probe.cpp
+    src/tool_dialect.cpp
     src/extension.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -45,6 +46,8 @@ endif()
 gufo_extension_target(
   NAME gufo_nemochonk_text
   SOURCES
+    src/continuation.cpp
+    src/runner.cpp
     src/provider.cpp
   LINK_LIBRARIES
     gufo_nemochonk_hip

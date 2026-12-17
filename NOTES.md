@@ -169,6 +169,12 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
   BF16 mode, greedy: **5/5** (primes low/high -> "25" with reasoning split; get_weather call {"city":"Paris","unit":"c"};
   tool result -> "It's currently 17°C and rainy in Paris"; streaming). API decode 19.3 tok/s, prefill ~40 tok/s.
 - Format goldens still 250/250 + 14/14 after the changes; probe greedy still 24/24 vs reference (BF16).
+- Shared prefix: PreparePrompt sets shared_prefix_tokens to the first [MODEL_SETTINGS] (BOS + system + tools); gufo
+  only plans such branch checkpoints at >= 512 tokens (retention.cpp).
+- `ref/cache_test.py` (serve -j 2, BF16, greedy, ~630-token system prompt): **10/10** cached answers equal cold
+  answers: repeat (632/632 cached), other question after another conversation (609 restored from the system
+  checkpoint + 28 prefilled), repeat after other, multi-turn (632 restored + 20), 3 concurrent repeats, 3 concurrent
+  fresh prompts. No WARN/ERROR in the server log.
 
 ## Next step
 1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from

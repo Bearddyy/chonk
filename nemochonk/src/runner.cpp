@@ -199,8 +199,12 @@ class Runner final : public ext::HipTextModelRunner {
     return RenderTokens(request);
   }
   std::optional<ext::TextPreparedPrompt> PreparePrompt(const ext::ChatRequest& request) const override {
-    // The rendered prompt ends at [/INST] or [/TOOL_RESULTS]; there is no mutable assistant opening.
-    return ext::TextPreparedPrompt{RenderTokens(request), {}, 0, 0};
+    // The rendered prompt ends at [/INST] or [/TOOL_RESULTS]; there is no mutable assistant opening. New
+    // conversations repeat everything before [MODEL_SETTINGS]: BOS, system prompts and tool declarations.
+    auto tokens = RenderTokens(request);
+    const auto settings = std::ranges::find(tokens, ctl_.settings);
+    const auto shared = settings == tokens.end() ? 0 : static_cast<std::size_t>(settings - tokens.begin());
+    return ext::TextPreparedPrompt{std::move(tokens), {}, 0, shared > 1 ? shared : 0};
   }
   ext::InitialOutputState InitialOutputState(const ext::ChatRequest&) const override {
     // The model opens its reasoning itself with [THINK]; the host's parsers take a leading block as reasoning.

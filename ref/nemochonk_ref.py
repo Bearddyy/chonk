@@ -434,6 +434,8 @@ class Model:
         T = len(tokens)
         for b, (mi, mk, fi, fk) in enumerate(c.blocks):
             t0 = time.time()
+            if fk is not None and not self.w.has(f"layers.{fi}.ffn_norm.weight"):
+                fi = mi  # the checkpoint stores 'E' FFN tensors under the mixer's sublayer index
             dump = {} if dump_dir else None
             a = self.read(S, f"layers.{mi}.attention_connection.reader.read_logit", f"layers.{mi}.attention_norm.weight")
             r = None

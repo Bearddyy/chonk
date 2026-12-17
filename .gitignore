@@ -3,3 +3,4 @@ hf/
 weights/
 design_tensors.json
 .venv/
+ref/out/

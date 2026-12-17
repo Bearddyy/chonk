@@ -65,6 +65,15 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
 - squared_relu with tanh clamp 16; unembedding logits in fp32; vocab 262144; untied embeddings.
 - MTP: 1 layer, depth 3, MoE, DSA (not fp8 kv), target_activation_layers -1.
 
+### User decisions on stage 0 (2026-12-17)
+- No reboot / no host changes for now.
+- GTT: leave at 110 GiB. `amdgpu.gttsize` doesn't exist on this kernel (no file in /sys/module/amdgpu/parameters);
+  the limit comes from `/etc/modprobe.d/ttm.conf`. 110 GiB is enough for ~65 GB weights + caches.
+- Memlock: leave at 8 MiB. Rootless podman clamps `--ulimit memlock=-1` to the host hard limit (checked:
+  containers get 8192 KiB), so existing gufo models already run this way. Revisit only if we see multi-second
+  GPU stalls or noisy timings; the fix is limits.d + re-login, no reboot.
+- Power: leave as is.
+
 ## Next step
 Waiting for the user's OK on the stage 0 changes. Then stage 1 (host changes, build gufo in gufo-dev, diagnose,
 optionally one official model speed check), then stage 2 DESIGN.md (stop for OK).

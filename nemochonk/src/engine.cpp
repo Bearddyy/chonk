@@ -654,6 +654,8 @@ struct Scratch {
   void* GPREP;  // GDP per-token prep records
   float* ISCORES;  // [istored_rows][capacity] indexer scores: computed once per block of rows, then the radix passes
   int istored_rows = 0;
+  std::uint32_t* ILIST = nullptr;   // [istored_rows][capacity] keys tied on the first digit (list path)
+  std::uint32_t* ILCOUNT = nullptr;  // [istored_rows], zero
   // MTP: input rows [T][2D], residual [T][D], the hidden state before the pass's first row and after its last
   // (draft) row, draft tokens; verify history of GDP state and conv inputs per GDP slot.
   bf16 *CAT = nullptr, *MS = nullptr, *HP = nullptr, *HM = nullptr;
@@ -722,10 +724,14 @@ Scratch* GetScratch(const Config& c, int capacity) {
     // (1M context: 512 rows). Selections do not depend on it.
     const char* mb = std::getenv("NEMOCHONK_IDX_STORED_MB");
     const double budget = (mb ? std::atof(mb) : 2048.0) * 1048576.0;
-    const int rows = static_cast<int>(budget / (4.0 * capacity)) / 64 * 64;
+    // Scores and the tie list: 8 bytes per row and key.
+    const int rows = static_cast<int>(budget / (8.0 * capacity)) / 64 * 64;
     s->istored_rows = std::clamp(rows, gpu::kIdxStoredRows, 4096);
   }
   s->ISCORES = f(static_cast<std::size_t>(s->istored_rows) * capacity);
+  s->ILIST = u(static_cast<std::size_t>(s->istored_rows) * capacity);
+  s->ILCOUNT = u(s->istored_rows);
+  Check(hipMemset(s->ILCOUNT, 0, s->istored_rows * 4), "scratch");
   s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(D);
   s->TOKM = static_cast<std::int32_t*>(s->mem.Get(64));
   s->PROBM = static_cast<float*>(s->mem.Get(64));
@@ -1019,6 +1025,8 @@ struct PassOps {
     ia.stored = x->ISCORES;
     ia.stored_ld = static_cast<std::size_t>(s.capacity);
     ia.stored_rows = x->istored_rows;
+    ia.list = x->ILIST;
+    ia.list_count = x->ILCOUNT;
     gpu::IndexerTopK(ia, st);
     gpu::AttnRowsArgs ar{};
     ar.q = x->QKV;

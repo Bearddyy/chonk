@@ -159,6 +159,11 @@ int main(int argc, char** argv) {
       sb.stored_rows = std::atoi(rows);
       Check(hipMalloc(&sb.stored, static_cast<std::size_t>(sb.stored_rows) * (pos0 + T) * 4), "m");
       sb.stored_ld = static_cast<std::size_t>(pos0 + T);
+      if (!std::getenv("IDX_NO_LIST")) {
+        Check(hipMalloc(&sb.list, static_cast<std::size_t>(sb.stored_rows) * (pos0 + T) * 4), "m");
+        Check(hipMalloc(&sb.list_count, static_cast<std::size_t>(sb.stored_rows) * 4), "m");
+        Check(hipMemset(sb.list_count, 0, static_cast<std::size_t>(sb.stored_rows) * 4), "z");
+      }
       std::int32_t* sel2;
       Check(hipMalloc(&sel2, static_cast<std::size_t>(T) * topk * 4), "m");
       sb.sel = sel2;

@@ -1785,7 +1785,7 @@ __device__ __forceinline__ H16 Fp8x16ToF16(uint4 u) {
   return r.h;
 }
 
-enum class IdxMode : int { kHist0, kHist1, kHist2, kHist3, kEmit, kScores };
+enum class IdxMode : int { kHist0, kHist1, kHist2, kHist3, kEmit, kScores, kScoresHist0 };
 
 template <IdxMode M>
 __global__ __launch_bounds__(128) void IdxPassKernel(IdxArgs a) {
@@ -1802,6 +1802,7 @@ __global__ __launch_bounds__(128) void IdxPassKernel(IdxArgs a) {
     for (int i = threadIdx.x; i < rows * 128; i += 128) (&hist[0][0])[i] = 0;
     __syncthreads();
   }
+  constexpr bool kStore = M == IdxMode::kScores || M == IdxMode::kScoresHist0;
   const int nmax = a.pos0 + a.T;  // keys stored so far
   Acc acc[2][4];
 #pragma unroll
@@ -1853,16 +1854,17 @@ __global__ __launch_bounds__(128) void IdxPassKernel(IdxArgs a) {
         v += __shfl_xor(v, 2, 32);
         if (h != 0 || t >= a.T || n > a.pos0 + t || a.pos0 + t + 1 <= a.topk) continue;
         const std::uint32_t key = OrderKey(v);
-        if constexpr (M == IdxMode::kScores) {
+        if constexpr (kStore) {
           if (a.debug_scores) a.debug_scores[static_cast<std::size_t>(t) * (a.pos0 + a.T) + n] = v;
           else a.stored[static_cast<std::size_t>(t) * a.stored_ld + n] = v;
+          if constexpr (M == IdxMode::kScoresHist0) atomicAdd(&hist[tl][(key >> 24) >> 1], 1u << (16 * ((key >> 24) & 1)));
         } else if constexpr (M == IdxMode::kEmit) {
           const std::uint32_t thr = a.prefix[t];
           std::uint32_t* m = nullptr;
           if (key > thr) m = a.above;
           else if (key == thr) m = a.ties;
           if (m) atomicOr(m + static_cast<std::size_t>(t) * a.words + (n >> 5), 1u << (n & 31));
-        } else {
+        } else if constexpr (M != IdxMode::kScoresHist0) {
           constexpr int d = static_cast<int>(M), shift = 24 - 8 * d;
           if (d > 0 && (key >> (shift + 8)) != a.prefix[t]) continue;
           const std::uint32_t bin = (key >> shift) & 0xFFu;
@@ -1916,6 +1918,84 @@ __global__ __launch_bounds__(256) void IdxScorePassKernel(IdxArgs a) {
   }
 }
 
+// List path, after digit 0 (prefix = top 8 bits of the threshold): keys above it set their above bit; keys equal
+// to it are appended to the row's list and counted in the digit-1 histogram. Block = (1024 keys, row).
+__global__ __launch_bounds__(256) void IdxListBuildKernel(IdxArgs a) {
+  __shared__ std::uint32_t hist[256];
+  __shared__ std::uint32_t wcount[8], base;
+  const int t = blockIdx.y, n0 = blockIdx.x * kIdxScoreChunk, ctx = a.pos0 + t + 1;
+  if (ctx <= a.topk || n0 >= ctx) return;
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const float* sc = a.stored + static_cast<std::size_t>(t) * a.stored_ld;
+  std::uint32_t* list = a.list + static_cast<std::size_t>(t) * a.stored_ld;
+  const std::uint32_t pre = a.prefix[t];
+  hist[threadIdx.x] = 0;
+  __syncthreads();
+  const int n1 = min(n0 + kIdxScoreChunk, ctx);
+  for (int c0 = n0; c0 < n1; c0 += 256) {
+    const int n = c0 + threadIdx.x;
+    std::uint32_t key = 0;
+    bool tie = false;
+    if (n < n1) {
+      key = OrderKey(sc[n]);
+      const std::uint32_t top = key >> 24;
+      if (top > pre) atomicOr(a.above + static_cast<std::size_t>(t) * a.words + (n >> 5), 1u << (n & 31));
+      tie = top == pre;
+      if (tie) atomicAdd(&hist[(key >> 16) & 0xFFu], 1u);
+    }
+    const std::uint32_t m = static_cast<std::uint32_t>(__ballot(tie));
+    if (lane == 0) wcount[wave] = __popc(m);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      std::uint32_t total = 0;
+      for (int w = 0; w < 8; ++w) {
+        const std::uint32_t c = wcount[w];
+        wcount[w] = total;
+        total += c;
+      }
+      base = total ? atomicAdd(a.list_count + t, total) : 0u;
+    }
+    __syncthreads();
+    if (tie) list[base + wcount[wave] + __popc(m & ((1u << lane) - 1u))] = static_cast<std::uint32_t>(n);
+    __syncthreads();
+  }
+  const std::uint32_t v = hist[threadIdx.x];
+  if (v) atomicAdd(a.hist + static_cast<std::size_t>(t) * 256 + threadIdx.x, v);
+}
+
+// List path, digits 2 and 3 (D < 4: histogram of digit D of listed keys matching the prefix) and the emit (D == 4).
+// Block = (slice, row); blocks stride over the row's list.
+constexpr int kIdxListBlocks = 32;
+template <int D>
+__global__ __launch_bounds__(256) void IdxListPassKernel(IdxArgs a) {
+  __shared__ std::uint32_t hist[256];
+  const int t = blockIdx.y, ctx = a.pos0 + t + 1;
+  if (ctx <= a.topk) return;
+  const float* sc = a.stored + static_cast<std::size_t>(t) * a.stored_ld;
+  const std::uint32_t* list = a.list + static_cast<std::size_t>(t) * a.stored_ld;
+  const std::uint32_t count = a.list_count[t];
+  const std::uint32_t pre = a.prefix[t];
+  if constexpr (D < 4) {
+    hist[threadIdx.x] = 0;
+    __syncthreads();
+    constexpr int shift = 24 - 8 * D;
+    for (std::uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += kIdxListBlocks * 256) {
+      const std::uint32_t key = OrderKey(sc[list[i]]);
+      if ((key >> (shift + 8)) != pre) continue;
+      atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+    }
+    __syncthreads();
+    const std::uint32_t v = hist[threadIdx.x];
+    if (v) atomicAdd(a.hist + static_cast<std::size_t>(t) * 256 + threadIdx.x, v);
+  } else {
+    for (std::uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += kIdxListBlocks * 256) {
+      const std::uint32_t n = list[i], key = OrderKey(sc[n]);
+      std::uint32_t* m = key > pre ? a.above : key == pre ? a.ties : nullptr;
+      if (m) atomicOr(m + static_cast<std::size_t>(t) * a.words + (n >> 5), 1u << (n & 31));
+    }
+  }
+}
+
 // One wave per row: the digit d holding the need-th largest key; clears the row's histogram.
 __global__ __launch_bounds__(256) void IdxSelectKernel(IdxArgs a, int d) {
   const int lane = threadIdx.x & 31, t = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1963,6 +2043,7 @@ __global__ __launch_bounds__(256) void IdxCompactKernel(IdxArgs a) {
   std::int32_t* sel = a.sel + static_cast<std::size_t>(t) * a.topk;
   const std::uint32_t need = a.need[t];
   if (threadIdx.x == 0) base_sel = 0, base_tie = 0;
+  if (a.list_count && threadIdx.x == 0) a.list_count[t] = 0;
   __syncthreads();
   for (int w0 = 0; w0 < words; w0 += 256) {
     const int w = w0 + threadIdx.x;
@@ -2574,8 +2655,27 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
   const auto stored_pass = [&](const IdxArgs& b) {
     const dim3 g((b.pos0 + b.T + kIdxKeys - 1) / kIdxKeys, (b.T + kIdxTok - 1) / kIdxTok);
     const int sb = (b.T + 7) / 8;
-    IdxPassKernel<IdxMode::kScores><<<g, 128, 0, stream>>>(b);
     const dim3 sg((b.pos0 + b.T + kIdxScoreChunk - 1) / kIdxScoreChunk, b.T);
+    static const bool use_list = [] {
+      const char* e = std::getenv("NEMOCHONK_IDX_LIST");
+      return !(e && !std::strcmp(e, "0"));
+    }();
+    if (b.list && use_list) {
+      const dim3 lg(kIdxListBlocks, b.T);
+      IdxPassKernel<IdxMode::kScores><<<g, 128, 0, stream>>>(b);
+      IdxScorePassKernel<0><<<sg, 256, 0, stream>>>(b);  // (a histogram fused into the score kernel was slower)
+      IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 0);
+      IdxListBuildKernel<<<sg, 256, 0, stream>>>(b);
+      IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 1);
+      IdxListPassKernel<2><<<lg, 256, 0, stream>>>(b);
+      IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 2);
+      IdxListPassKernel<3><<<lg, 256, 0, stream>>>(b);
+      IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 3);
+      IdxListPassKernel<4><<<lg, 256, 0, stream>>>(b);
+      IdxCompactKernel<<<b.T, 256, 0, stream>>>(b);
+      return;
+    }
+    IdxPassKernel<IdxMode::kScores><<<g, 128, 0, stream>>>(b);
     IdxScorePassKernel<0><<<sg, 256, 0, stream>>>(b);
     IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 0);
     IdxScorePassKernel<1><<<sg, 256, 0, stream>>>(b);
@@ -2607,7 +2707,7 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
       b.above += static_cast<std::size_t>(b0) * a.words;
       b.ties += static_cast<std::size_t>(b0) * a.words;
       b.sel += static_cast<std::size_t>(b0) * a.topk;
-      stored_pass(b);
+      stored_pass(b);  // stored, list and list_count: per block (rows of the block)
     }
     LAUNCH_CHECK("IndexerTopK");
     return;

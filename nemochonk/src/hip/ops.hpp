@@ -224,6 +224,11 @@ struct IdxArgs {
   // > 0: stored holds this many rows; any T runs in blocks of stored_rows rows on the stored-score path (scores
   // computed once instead of once per radix pass; same selections).
   int stored_rows = 0;
+  // Optional with stored: [stored rows][stored_ld] u32 and [stored rows] u32 (zero; left zero). After the first
+  // digit, one pass over the scores marks keys above it and lists the keys tied on it; the later digits and the
+  // emit read only the list. Same selections.
+  std::uint32_t* list = nullptr;
+  std::uint32_t* list_count = nullptr;
 };
 inline constexpr int kIdxStoredRows = 64;
 void IndexerTopK(const IdxArgs& a, hipStream_t stream);

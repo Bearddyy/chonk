@@ -357,11 +357,16 @@ __device__ __forceinline__ std::size_t RowBytes(Fmt f, int k) {
 // Block = 8 waves, each R consecutive output rows. Lanes stride over 32-element groups, U groups per step with all
 // U*R weight loads issued first. x is read through the cache (shared by the R rows); activation quantisation, if
 // any, has already been applied (Gemv runs ActQuant first).
-template <Fmt F, int T, int R, int U>
+//
+// S > 1 splits each row's groups over S waves of the block (for few, long rows), summed in order through LDS.
+template <Fmt F, int T, int R, int U, int S>
 __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-  const int row0 = (blockIdx.x * 8 + wave) * R;
-  if (row0 >= a.m.n) return;
+  const int sub = wave % S;
+  const int row0 = (blockIdx.x * (8 / S) + wave / S) * R;
+  if constexpr (S == 1) {
+    if (row0 >= a.m.n) return;
+  }
   const char* wb = static_cast<const char*>(a.m.w);
   const char* sb = static_cast<const char*>(a.m.s);
   const bf16* x = a.x;
@@ -391,17 +396,17 @@ __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
   for (int r = 0; r < R; ++r)
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
-  for (int g0 = lane; g0 < groups; g0 += 32 * U) {
+  for (int g0 = lane + 32 * sub; g0 < groups; g0 += 32 * S * U) {
     Raw<F> raw[U][R];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
-      const int g = min(g0 + 32 * u, groups - 1);
+      const int g = min(g0 + 32 * S * u, groups - 1);
 #pragma unroll
       for (int r = 0; r < R; ++r) raw[u][r] = LoadRaw<F>(wr[r], sr[r], g);
     }
 #pragma unroll
     for (int u = 0; u < U; ++u) {
-      const int g = g0 + 32 * u;
+      const int g = g0 + 32 * S * u;
       if (g >= groups) break;
 #pragma unroll
       for (int t = 0; t < T; ++t) {
@@ -418,6 +423,23 @@ __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
   for (int r = 0; r < R; ++r)
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[r][t] = WaveSum(acc[r][t]);
+  if constexpr (S > 1) {
+    __shared__ float part[8][R * T];
+    if (lane == 0) {
+#pragma unroll
+      for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) part[wave][r * T + t] = acc[r][t];
+    }
+    __syncthreads();
+    if (sub != 0) return;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+#pragma unroll
+        for (int j = 1; j < S; ++j) acc[r][t] += part[wave + j][r * T + t];
+  }
   if (lane == 0) {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -429,36 +451,50 @@ __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
   }
 }
 
-int g_tune_r = 0, g_tune_u = 0;
+int g_tune_r = 0, g_tune_u = 0, g_tune_s = 0;
 
-template <Fmt F, int T, int R, int U>
+template <Fmt F, int T, int R, int U, int S>
 void GemvLaunch(const GemvArgs& a, hipStream_t stream) {
   const int slots = a.m.experts ? a.slots : 1;
-  const dim3 grid((a.m.n + 8 * R - 1) / (8 * R), slots);
-  GemvKernel<F, T, R, U><<<grid, 256, 0, stream>>>(a);
+  constexpr int rows_per_block = 8 / S * R;
+  const dim3 grid((a.m.n + rows_per_block - 1) / rows_per_block, slots);
+  GemvKernel<F, T, R, U, S><<<grid, 256, 0, stream>>>(a);
+}
+
+template <Fmt F, int T, int R, int U>
+void GemvS(const GemvArgs& a, int s, hipStream_t stream) {
+  if (s >= 4) GemvLaunch<F, T, R, U, 4>(a, stream);
+  else if (s >= 2) GemvLaunch<F, T, R, U, 2>(a, stream);
+  else GemvLaunch<F, T, R, U, 1>(a, stream);
 }
 
 template <Fmt F, int T, int R>
-void GemvU(const GemvArgs& a, int u, hipStream_t stream) {
-  if (u >= 4) GemvLaunch<F, T, R, 4>(a, stream);
-  else if (u >= 2) GemvLaunch<F, T, R, 2>(a, stream);
-  else GemvLaunch<F, T, R, 1>(a, stream);
+void GemvU(const GemvArgs& a, int u, int s, hipStream_t stream) {
+  if (u >= 4) GemvS<F, T, R, 4>(a, s, stream);
+  else if (u >= 2) GemvS<F, T, R, 2>(a, s, stream);
+  else GemvS<F, T, R, 1>(a, s, stream);
 }
 
 template <Fmt F, int T>
 void GemvRows(const GemvArgs& a, hipStream_t stream) {
   const int groups = a.m.k / 32;
+  const long rows = static_cast<long>(a.m.n) * (a.m.experts ? a.slots : 1);
   // Tuned with nemochonk_gemv_bench (cold weights, gfx1151): short rows (< 32 groups, lanes idle) take two rows
-  // per wave; long rows (>= 128 groups) four groups in flight per lane; several tokens two rows, one group.
-  int r = 1, u = 1;
+  // per wave; long rows (>= 128 groups) four groups in flight per lane, or, when rows are few, split over four waves;
+  // several tokens two rows, one group.
+  int r = 1, u = 1, s = 1;
   if (T > 1) r = 2;
   else if (groups < 32) r = 2;
-  else if (groups >= 128) u = 4;
+  else if (groups >= 128) {
+    if (rows < 6144) s = 4;
+    else u = 4;
+  }
   if (g_tune_r) r = g_tune_r;
   if (g_tune_u) u = g_tune_u;
-  if (r >= 4) GemvU<F, T, 4>(a, u, stream);
-  else if (r >= 2) GemvU<F, T, 2>(a, u, stream);
-  else GemvU<F, T, 1>(a, u, stream);
+  if (g_tune_s) s = g_tune_s;
+  if (r >= 4) GemvU<F, T, 4>(a, u, s, stream);
+  else if (r >= 2) GemvU<F, T, 2>(a, u, s, stream);
+  else GemvU<F, T, 1>(a, u, s, stream);
 }
 
 template <Fmt F>
@@ -696,25 +732,32 @@ __global__ void ActQuantKernel(const bf16* x, int ldx, int k, bf16* out, int ldo
 
 // ---------------------------------------------------------------- residual streams
 
-__global__ void WideReadKernel(const bf16* S, int streams, int D, const float* f, const bf16* w, float eps, bf16* out) {
+// One block per row; each thread keeps its kWidePer mixed values in registers (D <= 1024 * kWidePer).
+constexpr int kWidePer = 4;
+__global__ __launch_bounds__(1024) void WideReadKernel(const bf16* S, int streams, int D, const float* f,
+                                                       const bf16* w, float eps, bf16* out) {
   __shared__ float scratch[32];
   const int t = blockIdx.x;
   const bf16* s = S + static_cast<std::size_t>(t) * streams * D;
+  float m[kWidePer];
   float ss = 0.0f;
-  for (int i = threadIdx.x; i < D; i += blockDim.x) {
-    float m = 0.0f;
-    for (int j = 0; j < streams; ++j) m += Bf(s[j * D + i]) * f[j];
-    const float mb = RoundBf(m);
-    ss += mb * mb;
+#pragma unroll
+  for (int p = 0; p < kWidePer; ++p) {
+    const int i = threadIdx.x + p * blockDim.x;
+    m[p] = 0.0f;
+    if (i < D) {
+      for (int j = 0; j < streams; ++j) m[p] += Bf(s[j * D + i]) * f[j];
+      m[p] = RoundBf(m[p]);
+      ss += m[p] * m[p];
+    }
   }
   const float r = rsqrtf(BlockSum(ss, scratch) / static_cast<float>(D) + eps);
-  for (int i = threadIdx.x; i < D; i += blockDim.x) {
-    float m = 0.0f;
-    for (int j = 0; j < streams; ++j) m += Bf(s[j * D + i]) * f[j];
-    out[static_cast<std::size_t>(t) * D + i] = ToBf(RoundBf(m) * r * Bf(w[i]));
+#pragma unroll
+  for (int p = 0; p < kWidePer; ++p) {
+    const int i = threadIdx.x + p * blockDim.x;
+    if (i < D) out[static_cast<std::size_t>(t) * D + i] = ToBf(m[p] * r * Bf(w[i]));
   }
 }
-
 __global__ void WideWriteKernel(bf16* S, int streams, int D, const bf16* u, const bf16* u2, const float* ret,
                                 const float* wr) {
   const int t = blockIdx.y;
@@ -1201,9 +1244,10 @@ void Gemv(const GemvArgs& in, hipStream_t stream) {
   LAUNCH_CHECK("Gemv");
 }
 
-void GemvTune(int rows_per_wave, int groups_per_step) {
+void GemvTune(int rows_per_wave, int groups_per_step, int waves_per_row) {
   g_tune_r = rows_per_wave;
   g_tune_u = groups_per_step;
+  g_tune_s = waves_per_row;
 }
 
 void GemvReference(const GemvArgs& a, hipStream_t stream) {
@@ -1245,7 +1289,9 @@ void ActQuant(const bf16* x, int ldx, int T, int k, bf16* out, int ldo, hipStrea
 
 void WideRead(const bf16* S, int T, int streams, int D, const float* f, const bf16* w, float eps, bf16* out,
               hipStream_t stream) {
-  WideReadKernel<<<T, 256, 0, stream>>>(S, streams, D, f, w, eps, out);
+  if (D > 1024 * kWidePer) throw std::invalid_argument("WideRead: D too large");
+  const int threads = std::min(1024, ((D + kWidePer - 1) / kWidePer + 31) / 32 * 32);
+  WideReadKernel<<<T, threads, 0, stream>>>(S, streams, D, f, w, eps, out);
   LAUNCH_CHECK("WideRead");
 }
 

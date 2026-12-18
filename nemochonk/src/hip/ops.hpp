@@ -53,7 +53,7 @@ struct GemvArgs {
   Epi epi = Epi::kBf16;
 };
 void Gemv(const GemvArgs& a, hipStream_t stream);
-void GemvTune(int rows_per_wave, int groups_per_step);  // bench override; 0 = heuristic
+void GemvTune(int rows_per_wave, int groups_per_step, int waves_per_row);  // bench override; 0 = heuristic
 void GemvReference(const GemvArgs& a, hipStream_t stream);  // first version, for tests
 
 // Prefill projections on WMMA (BF16 operands, f32 accumulation). Weights decode exactly to BF16 (FP8/FP4 with their

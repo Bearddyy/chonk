@@ -204,13 +204,14 @@ int main(int argc, char** argv) {
     const double t_ref = time(true), t_new = time(false);
     const double bytes = static_cast<double>(one) * (c.experts ? kSlots : 1);
     if (sweep) {
-      for (int rr : {1, 2, 4})
-        for (int uu : {1, 2, 4}) {
-          gpu::GemvTune(rr, uu);
-          const double t = time(false);
-          std::printf("    R=%d U=%d %9.1f us %7.1f GB/s\n", rr, uu, t, bytes / t / 1e3);
-        }
-      gpu::GemvTune(0, 0);
+      for (int rr : {1, 2})
+        for (int uu : {1, 2, 4})
+          for (int ss : {1, 2, 4}) {
+            gpu::GemvTune(rr, uu, ss);
+            const double t = time(false);
+            std::printf("    R=%d U=%d S=%d %9.1f us %7.1f GB/s\n", rr, uu, ss, t, bytes / t / 1e3);
+          }
+      gpu::GemvTune(0, 0, 0);
     }
     std::printf("%-18s %10.3g %10.3g %9.1f %9.1f %9.1f %9.1f\n", c.name, maxdiff, maxdiff / maxref, t_ref, t_new,
                 bytes / t_ref / 1e3, bytes / t_new / 1e3);

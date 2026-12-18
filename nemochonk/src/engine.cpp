@@ -162,9 +162,20 @@ struct BlockW {
   MoeW moe{};
 };
 
+// The MTP head: x = linear([norm_e(embed(token)), norm_h(hidden)]); a DSA layer with a shortcut MoE on x; then
+// h = norm(residual); logits from the trunk's head.
+struct MtpW {
+  Mat linear;
+  const bf16 *norm_e, *norm_h, *attn_norm, *sc_norm, *ffn_norm, *out_norm;
+  const float* one;  // [1] = 1: single-stream residual steps
+  DsaW dsa;
+  MoeW moe;
+};
+
 struct Model {
   DeviceAlloc mem;
   std::vector<BlockW> blocks;
+  MtpW mtp{};
   const bf16* emb = nullptr;
   Mat head;
   const float* ro_rf = nullptr;
@@ -380,6 +391,31 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
   Loader L(ck, *m_);
   const Config& c = cfg_;
   const Fmt gdp_fmt = opt.gdp_bf16 ? Fmt::kBf16 : Fmt::kQ8;
+  const auto load_dsa = [&](const std::string& a) {
+    DsaW d;
+    d.qkv = L.Matrix({a + "wq", a + "wk", a + "wv"}, Fmt::kFp8);
+    d.wo = L.Matrix({a + "wo"}, Fmt::kFp8);
+    d.wqb = L.Matrix({a + "indexer.wq_b"}, Fmt::kFp8);
+    d.kwp = L.Matrix({a + "indexer.wk", a + "indexer.weights_proj"}, Fmt::kBf16);
+    d.qn_w = L.Bf16(a + "indexer.q_input_norm.weight");
+    d.qn_b = L.Bf16(a + "indexer.q_input_norm.bias");
+    d.kn_w = L.Bf16(a + "indexer.k_norm.weight");
+    d.kn_b = L.Bf16(a + "indexer.k_norm.bias");
+    return d;
+  };
+  const auto load_moe = [&](const std::string& pf) {
+    MoeW m;
+    m.gate = L.Matrix({pf + "gate"}, Fmt::kBf16);
+    m.bias = L.F32(pf + "router_biases");
+    m.down = L.Matrix({pf + "routed_expert_down_proj"}, Fmt::kQ8);
+    m.up = L.Matrix({pf + "routed_expert_up_proj"}, Fmt::kQ8);
+    m.rnorm = L.Bf16(pf + "routed_expert_norm.weight");
+    m.e1 = L.Experts(pf + "experts", "w1", c.n_experts);
+    m.e2 = L.Experts(pf + "experts", "w2", c.n_experts);
+    m.shared.w1 = L.Matrix({pf + "shared_experts.w1"}, Fmt::kFp8);
+    m.shared.w2 = L.Matrix({pf + "shared_experts.w2"}, Fmt::kFp8);
+    return m;
+  };
   for (const Block& b : c.blocks) {
     BlockW w;
     const std::string pm = "layers." + std::to_string(b.mixer_index) + ".";
@@ -401,14 +437,7 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
       w.gdp.dtb = L.F32(a + "decay.dt_bias");
       w.gdp.onorm = L.F32(a + "o_norm.weight");
     } else {
-      w.dsa.qkv = L.Matrix({a + "wq", a + "wk", a + "wv"}, Fmt::kFp8);
-      w.dsa.wo = L.Matrix({a + "wo"}, Fmt::kFp8);
-      w.dsa.wqb = L.Matrix({a + "indexer.wq_b"}, Fmt::kFp8);
-      w.dsa.kwp = L.Matrix({a + "indexer.wk", a + "indexer.weights_proj"}, Fmt::kBf16);
-      w.dsa.qn_w = L.Bf16(a + "indexer.q_input_norm.weight");
-      w.dsa.qn_b = L.Bf16(a + "indexer.q_input_norm.bias");
-      w.dsa.kn_w = L.Bf16(a + "indexer.k_norm.weight");
-      w.dsa.kn_b = L.Bf16(a + "indexer.k_norm.bias");
+      w.dsa = load_dsa(a);
     }
     if (b.ffn != Ffn::kNone) {
       const std::string pf = "layers." + std::to_string(b.ffn_index) + ".";
@@ -422,15 +451,7 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
           rf[i] = Bf16ToF32(F32ToBf16(Sigmoid(ck.ScalarF32(pf + "shortcut_moe_reader.read_logit", i))));
         w.sc_rf = L.Floats(rf);
         w.sc_norm = L.Bf16(pf + "shortcut_moe_pre_norm.weight");
-        w.moe.gate = L.Matrix({pf + "gate"}, Fmt::kBf16);
-        w.moe.bias = L.F32(pf + "router_biases");
-        w.moe.down = L.Matrix({pf + "routed_expert_down_proj"}, Fmt::kQ8);
-        w.moe.up = L.Matrix({pf + "routed_expert_up_proj"}, Fmt::kQ8);
-        w.moe.rnorm = L.Bf16(pf + "routed_expert_norm.weight");
-        w.moe.e1 = L.Experts(pf + "experts", "w1", c.n_experts);
-        w.moe.e2 = L.Experts(pf + "experts", "w2", c.n_experts);
-        w.moe.shared.w1 = L.Matrix({pf + "shared_experts.w1"}, Fmt::kFp8);
-        w.moe.shared.w2 = L.Matrix({pf + "shared_experts.w2"}, Fmt::kFp8);
+        w.moe = load_moe(pf);
       }
     }
     m_->blocks.push_back(w);
@@ -449,6 +470,23 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
     m_->ro_rf = L.Floats(rf);
   }
   m_->final_norm = L.Bf16("norm.weight");
+  mtp_ = opt.mtp && c.mtp_depth > 0 && ck.Has("mtp_linear.weight");
+  if (mtp_) {
+    MtpW& t = m_->mtp;
+    const std::string p = "mtp_layers.0.";
+    t.linear = L.Matrix({"mtp_linear"}, Fmt::kFp8);
+    if (t.linear.n != c.dim || t.linear.k != 2 * c.dim) throw std::runtime_error("mtp_linear: unexpected shape");
+    t.norm_e = L.Bf16("mtp_norm_e.weight");
+    t.norm_h = L.Bf16("mtp_norm_h.weight");
+    t.out_norm = L.Bf16("mtp_norm.weight");
+    t.attn_norm = L.Bf16(p + "attention_norm.weight");
+    t.ffn_norm = L.Bf16(p + "ffn_norm.weight");
+    t.sc_norm = L.Bf16(p + "shortcut_moe_pre_norm.weight");
+    t.one = L.Floats({1.0f});
+    t.dsa = load_dsa(p + "attention.");
+    t.moe = load_moe(p);
+    identity_ += "mtp=rows\n";
+  }
   L.Finish();
   Check(hipDeviceSynchronize(), "load");
   if (opt.verbose)
@@ -473,7 +511,7 @@ std::unique_ptr<Session> Engine::NewSession(int capacity) {
     s->conv.push_back(static_cast<bf16*>(s->mem.Get(2 * static_cast<std::size_t>(c.gdp_conv - 1) * C)));
   }
   const std::size_t cap = static_cast<std::size_t>(capacity);
-  for (int i = 0; i < c.n_dsa; ++i) {
+  for (int i = 0; i < DsaSlots(); ++i) {
     s->kc.push_back(static_cast<std::uint8_t*>(s->mem.Get(cap * c.head_dim)));
     s->vc.push_back(static_cast<std::uint8_t*>(s->mem.Get(cap * c.head_dim)));
     s->ic.push_back(static_cast<std::uint8_t*>(s->mem.Get(cap * c.idx_dim)));
@@ -514,6 +552,12 @@ struct Scratch {
   float* APART;
   void* GPREP;  // GDP per-token prep records
   float* ISCORES;  // [kIdxStoredRows][capacity] indexer scores for few-row passes
+  // MTP: input rows [T][2D], residual [T][D], the hidden state before the pass's first row and after its last
+  // (draft) row, draft tokens; verify history of GDP state and conv inputs per GDP slot.
+  bf16 *CAT = nullptr, *MS = nullptr, *HP = nullptr, *HM = nullptr;
+  std::int32_t* TOKM = nullptr;
+  float* GHIST = nullptr;
+  bf16* CHIST = nullptr;
   int capacity = 0;
 };
 
@@ -543,7 +587,7 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->Q8 = f(T * c.idx_heads * c.idx_dim), s->WEFF = f(T * c.idx_heads);
   s->SC = f(capacity);
   s->PART = f(gpu::AttentionScratchFloats(std::max(capacity, c.idx_topk), c.n_heads, c.head_dim));
-  s->LOGITS = f(c.vocab);
+  s->LOGITS = f(static_cast<std::size_t>(Engine::kMaxVerify) * c.vocab);
   s->IDS = static_cast<std::int32_t*>(s->mem.Get(slots * 4));
   s->SEL = static_cast<std::int32_t*>(s->mem.Get(c.idx_topk * 4));
   s->TOK = static_cast<std::int32_t*>(s->mem.Get(T * 4));
@@ -571,6 +615,11 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->APART = f(T * c.n_heads * gpu::kMaxAttnChunks * (c.head_dim + 2));
   s->GPREP = s->mem.Get(T * c.gdp_heads * gpu::kGdpPrepBytes);
   s->ISCORES = f(static_cast<std::size_t>(gpu::kIdxStoredRows) * capacity);
+  s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(D);
+  s->TOKM = static_cast<std::int32_t*>(s->mem.Get(64));
+  const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
+  s->GHIST = f(static_cast<std::size_t>(c.n_gdp) * (Engine::kMaxVerify - 1) * hvk);
+  s->CHIST = b(static_cast<std::size_t>(c.n_gdp) * (3 + Engine::kMaxVerify) * C);
   return s.get();
 }
 }  // namespace
@@ -592,11 +641,12 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* lo
   if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(tokens.size()));
   // A failure part way leaves state that matches no position.
   s.coherent = false;
+  if (mtp_) MtpFrontierHidden(s);
   const std::size_t pass = PassTokens();
   for (std::size_t i = 0; i < tokens.size(); i += pass) {
     const int T = static_cast<int>(std::min<std::size_t>(pass, tokens.size() - i));
     const bool last = i + T == tokens.size();
-    Chunk(s, tokens.data() + i, T, last && logits, dump);
+    Chunk(s, tokens.data() + i, T, last && logits ? 1 : 0, false, dump);
     if (last) {
       Scratch* x = GetScratch(cfg_, s.capacity);
       const std::size_t row = static_cast<std::size_t>(cfg_.streams) * cfg_.dim;
@@ -611,6 +661,96 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* lo
   }
   // The cache copies session state on its own streams.
   Check(hipStreamSynchronize(stream_), "sync");
+  s.coherent = true;
+}
+
+// HP = the trunk's hidden state at the frontier (pos - 1): the MTP input of the next row. Zero at pos 0.
+void Engine::MtpFrontierHidden(Session& s) {
+  Scratch* x = GetScratch(cfg_, s.capacity);
+  gpu::WideRead(s.frontier, 1, cfg_.streams, cfg_.dim, m_->ro_rf, m_->final_norm, cfg_.norm_eps, x->HP, stream_);
+}
+
+void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
+                   const std::function<std::int32_t(const float*, int)>& pick) {
+  if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
+  if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
+  if (n < 1 || n >= kMaxVerify || s.pos + n > s.capacity) throw std::invalid_argument("nemochonk: draft count");
+  if (t0 < 0 || t0 >= cfg_.vocab) throw std::invalid_argument("nemochonk: token id out of range");
+  const Config& c = cfg_;
+  const int Dm = c.dim;
+  Scratch* x = GetScratch(c, s.capacity);
+  hipStream_t st = stream_;
+  if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(n));
+  MtpFrontierHidden(s);
+  Check(hipMemcpyAsync(x->TOKM, &t0, 4, hipMemcpyHostToDevice, st), "draft");
+  std::vector<float> host;
+  if (pick) host.resize(c.vocab);
+  for (int k = 0; k < n; ++k) {
+    const MtpW& t = m_->mtp;
+    gpu::RmsNormRows(m_->emb, Dm, x->TOKM + k, 1, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
+    gpu::RmsNormRows(k ? x->HM : x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
+    MtpPass(s, s.pos + k, 1, true);
+    if (pick) {
+      Check(hipMemcpyAsync(host.data(), x->LOGITS, c.vocab * 4, hipMemcpyDeviceToHost, st), "draft");
+      Check(hipStreamSynchronize(st), "draft");
+      const std::int32_t d = pick(host.data(), k);
+      if (d < 0 || d >= c.vocab) throw std::invalid_argument("nemochonk: draft token out of range");
+      Check(hipMemcpyAsync(x->TOKM + k + 1, &d, 4, hipMemcpyHostToDevice, st), "draft");
+    } else {
+      gpu::Argmax(x->LOGITS, c.vocab, x->TOKM + k + 1, st);
+    }
+  }
+  Check(hipMemcpyAsync(drafts, x->TOKM + 1, 4 * n, hipMemcpyDeviceToHost, st), "draft");
+  Check(hipStreamSynchronize(st), "draft");
+}
+
+void Engine::Verify(Session& s, std::span<const std::int32_t> tokens, float* logits) {
+  if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
+  if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
+  const int T = static_cast<int>(tokens.size());
+  if (T < 1 || T > kMaxVerify || s.pos + T > s.capacity) throw std::invalid_argument("nemochonk: verify rows");
+  for (const auto t : tokens)
+    if (t < 0 || t >= cfg_.vocab) throw std::invalid_argument("nemochonk: token id out of range");
+  if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(T));
+  s.coherent = false;
+  const int pos0 = s.pos;
+  MtpFrontierHidden(s);
+  Chunk(s, tokens.data(), T, T, true, {});
+  s.pos = pos0;
+  verify_pos_ = pos0;
+  verify_rows_ = T;
+  Scratch* x = GetScratch(cfg_, s.capacity);
+  Check(hipMemcpyAsync(logits, x->LOGITS, static_cast<std::size_t>(T) * cfg_.vocab * 4, hipMemcpyDeviceToHost,
+                       stream_),
+        "logits");
+  Check(hipStreamSynchronize(stream_), "sync");
+}
+
+void Engine::Commit(Session& s, int accepted) {
+  if (verify_pos_ != s.pos || accepted < 1 || accepted > verify_rows_)
+    throw std::logic_error("nemochonk: commit without a matching verify");
+  const Config& c = cfg_;
+  Scratch* x = GetScratch(c, s.capacity);
+  hipStream_t st = stream_;
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
+  if (accepted < verify_rows_) {
+    for (int i = 0; i < c.n_gdp; ++i) {
+      const float* hs = x->GHIST + (static_cast<std::size_t>(i) * (kMaxVerify - 1) + (accepted - 1)) * hvk;
+      Check(hipMemcpyAsync(s.ssm[i], hs, hvk * 4, hipMemcpyDeviceToDevice, st), "commit");
+      const bf16* cs = x->CHIST + (static_cast<std::size_t>(i) * (3 + kMaxVerify) + accepted) * C;
+      Check(hipMemcpyAsync(s.conv[i], cs, static_cast<std::size_t>(3) * C * 2, hipMemcpyDeviceToDevice, st),
+            "commit");
+    }
+  }
+  const std::size_t row = static_cast<std::size_t>(c.streams) * c.dim;
+  Check(hipMemcpyAsync(s.frontier, x->S + static_cast<std::size_t>(accepted - 1) * row, row * 2,
+                       hipMemcpyDeviceToDevice, st),
+        "frontier");
+  Check(hipStreamSynchronize(st), "sync");
+  s.pos += accepted;
+  verify_pos_ = -1;
+  verify_rows_ = 0;
   s.coherent = true;
 }
 
@@ -661,31 +801,27 @@ std::int32_t Engine::Greedy(const std::vector<float>& logits) const {
   return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
-void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logits,
-                   const std::function<void(const BlockDump&)>& dump) {
-  const Config& c = cfg_;
-  Scratch* x = GetScratch(c, s.capacity);
-  hipStream_t st = stream_;
-  const int Dm = c.dim, NS = c.streams;
-  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
-  const int P = C + c.gdp_heads * c.gdp_v;
-  const int QKVW = c.n_heads * c.head_dim + 2 * c.head_dim;
-  const int pos0 = s.pos;
-  Check(hipMemcpyAsync(x->TOK, tokens, T * 4, hipMemcpyHostToDevice, st), "tokens");
-  gpu::Embed(m_->emb, x->TOK, T, NS, Dm, x->S, st);
+namespace {
+// One pass's kernels over T rows: projections and the DSA and MoE sublayers shared by the trunk and the MTP head.
+struct PassOps {
+  const Config& c;
+  Scratch* x;
+  hipStream_t st;
+  int T;
 
-  auto gemv = [&](const Mat& m, const bf16* in, int ldx, void* out, int ldo, gpu::Epi epi, bool aq) {
+  void gemv(const Mat& m, const bf16* in, int ldx, void* out, int ldo, gpu::Epi epi, bool aq, int rows = 0) const {
+    const int n = rows ? rows : T;
     gpu::GemvArgs g;
     g.m = m;
     g.x = in;
     g.ldx = ldx;
     g.out = out;
     g.ldo = ldo;
-    g.tokens = T;
+    g.tokens = n;
     g.epi = epi;
     g.act_quant = aq;
     g.xq = x->XQ;
-    if (T <= kGemvTokens) {
+    if (n <= kGemvTokens) {
       gpu::Gemv(g, st);
       return;
     }
@@ -694,39 +830,18 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
     q.x = in;
     q.ldx = ldx;
     if (aq) {
-      gpu::ActQuant(in, ldx, T, m.k, x->XQ, m.k, st);
+      gpu::ActQuant(in, ldx, n, m.k, x->XQ, m.k, st);
       q.x = x->XQ;
       q.ldx = m.k;
     }
     q.out = out;
     q.ldo = ldo;
-    q.tokens = T;
+    q.tokens = n;
     q.epi = epi;
     gpu::Gemm(q, st);
-  };
-
-  // Residual-stream steps: each write is fused with the reads that follow it (WideStep).
-  auto step = [&](const bf16* u, const bf16* u2, const float* ret, const float* wr, std::size_t next) {
-    gpu::WideStepArgs a;
-    a.S = x->S;
-    a.streams = NS;
-    a.D = Dm;
-    a.eps = c.norm_eps;
-    a.u = u;
-    a.u2 = u2;
-    a.ret = ret;
-    a.wr = wr;
-    if (next < c.blocks.size()) {
-      const BlockW& nw = m_->blocks[next];
-      a.out[a.reads++] = {nw.attn.rf, nw.attn.norm, x->A, false};
-      if (c.blocks[next].ffn == Ffn::kMoe) a.out[a.reads++] = {nw.sc_rf, nw.sc_norm, x->R, false};
-    } else if (want_logits) {
-      a.out[a.reads++] = {m_->ro_rf, m_->final_norm, x->HF, false};
-    }
-    gpu::WideStep(a, T, st);
-  };
-  auto gemv_pair = [&](const Mat& m1, void* out1, int ldo1, gpu::Epi e1, const Mat& m2, void* out2, int ldo2,
-                       gpu::Epi e2, const bf16* in, int ldx) {
+  }
+  void gemv_pair(const Mat& m1, void* out1, int ldo1, gpu::Epi e1, const Mat& m2, void* out2, int ldo2, gpu::Epi e2,
+                 const bf16* in, int ldx) const {
     if (T != 1) {
       gemv(m1, in, ldx, out1, ldo1, e1, false);
       gemv(m2, in, ldx, out2, ldo2, e2, false);
@@ -745,6 +860,195 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
     g2.ldo = ldo2;
     g2.epi = e2;
     gpu::GemvPair(g1, g2, st);
+  }
+
+  // DSA on x->A (normed input) at rows pos0..pos0+T-1 of DSA slot `slot`: stores the rows' keys and, unless
+  // keys_only, attends and writes x->M.
+  void Dsa(const DsaW& w, Session& s, int slot, int pos0, bool keys_only) const {
+    const int Dm = c.dim, qd = c.n_heads * c.head_dim, QKVW = qd + 2 * c.head_dim;
+    gemv(w.qkv, x->A, Dm, x->QKV, QKVW, gpu::Epi::kBf16, true);
+    gpu::KvStore(x->QKV + qd, QKVW, T, c.head_dim, s.kc[slot], s.ks[slot], pos0, st);
+    gpu::KvStore(x->QKV + qd + c.head_dim, QKVW, T, c.head_dim, s.vc[slot], s.vs[slot], pos0, st);
+    const int kw = c.idx_dim + c.idx_heads;
+    if (!keys_only) {
+      gpu::LayerNorm(x->A, Dm, T, Dm, w.qn_w, w.qn_b, c.idx_eps, x->LNA, Dm, st);
+      gemv(w.wqb, x->LNA, Dm, x->QI, c.idx_heads * c.idx_dim, gpu::Epi::kBf16, true);
+    }
+    gemv(w.kwp, x->A, Dm, x->KW, kw, gpu::Epi::kBf16, false);
+    gpu::LayerNorm(x->KW, kw, T, c.idx_dim, w.kn_w, w.kn_b, c.idx_eps, x->KI, c.idx_dim, st);
+    gpu::IndexerKeyStore(x->KI, c.idx_dim, T, c.idx_dim, s.ic[slot], s.is[slot], pos0, st);
+    if (keys_only) return;
+    const float wscale = 1.0f / std::sqrt(static_cast<float>(c.idx_dim)) / std::sqrt(static_cast<float>(c.idx_heads));
+    gpu::IndexerQuery(x->QI, c.idx_heads * c.idx_dim, x->KW + c.idx_dim, kw, T, c.idx_heads, c.idx_dim, wscale, x->Q8,
+                      x->WEFF, x->Q16, st);
+    gpu::IdxArgs ia{};
+    ia.q8 = x->Q8;
+    ia.q16 = x->Q16;
+    ia.w_eff = x->WEFF;
+    ia.codes = s.ic[slot];
+    ia.scales = s.is[slot];
+    ia.T = T;
+    ia.pos0 = pos0;
+    ia.topk = c.idx_topk;
+    ia.hist = x->IHIST;
+    ia.prefix = x->IPREFIX;
+    ia.need = x->INEED;
+    ia.above = x->IABOVE;
+    ia.ties = x->ITIES;
+    ia.words = x->iwords;
+    ia.sel = x->ISEL;
+    ia.stored = x->ISCORES;
+    ia.stored_ld = static_cast<std::size_t>(s.capacity);
+    gpu::IndexerTopK(ia, st);
+    gpu::AttnRowsArgs ar{};
+    ar.q = x->QKV;
+    ar.ldq = QKVW;
+    ar.H = c.n_heads;
+    ar.D = c.head_dim;
+    ar.T = T;
+    ar.pos0 = pos0;
+    ar.topk = c.idx_topk;
+    ar.kc = s.kc[slot];
+    ar.ks = s.ks[slot];
+    ar.vc = s.vc[slot];
+    ar.vs = s.vs[slot];
+    ar.sel = x->ISEL;
+    ar.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+    ar.partial = x->APART;
+    ar.out = x->AO;
+    ar.ldo = qd;
+    gpu::AttentionRows(ar, st);
+    gemv(w.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
+  }
+
+  // Shortcut MoE: routed experts on x->R into x->RT, the shared expert on x->F (already quantised) into x->SO.
+  void Moe(const MoeW& w) const {
+    const int Dm = c.dim;
+    gemv_pair(w.gate, x->LG, c.n_experts, gpu::Epi::kF32, w.down, x->Z, c.latent, gpu::Epi::kBf16, x->R, Dm);
+    gpu::Router(x->LG, T, c.n_experts, w.bias, c.top_k, c.routed_scale, x->IDS, x->WTS, st);
+    if (T <= kGemvTokens) {
+      gpu::GemvArgs g;
+      g.m = w.e1;
+      g.x = x->Z;
+      g.ldx = c.latent;
+      g.out = x->EH;
+      g.ldo = c.expert_hidden;
+      g.ids = x->IDS;
+      g.slots = T * c.top_k;
+      g.x_div = c.top_k;
+      g.act_quant = true;
+      g.xq = x->XQ;
+      g.epi = gpu::Epi::kRelu2Expert;
+      gpu::Gemv(g, st);
+      g.m = w.e2;
+      g.x = x->EH;
+      g.ldx = c.expert_hidden;
+      g.out = x->EO;
+      g.ldo = c.latent;
+      g.x_div = 1;
+      g.epi = gpu::Epi::kBf16;
+      gpu::Gemv(g, st);
+    } else {
+      const int slots = T * c.top_k;
+      gpu::ExpertPlan(x->IDS, slots, c.n_experts, x->ORDER, x->WORK, x->NWORK, st);
+      gpu::ActQuant(x->Z, c.latent, T, c.latent, x->XQ, c.latent, st);
+      gpu::GemmArgs q;
+      q.m = w.e1;
+      q.x = x->XQ;
+      q.ldx = c.latent;
+      q.out = x->EH;
+      q.ldo = c.expert_hidden;
+      q.order = x->ORDER;
+      q.work = x->WORK;
+      q.work_count = x->NWORK;
+      q.max_work = gpu::MaxExpertWork(slots, c.n_experts);
+      q.x_div = c.top_k;
+      q.epi = gpu::Epi::kRelu2Expert;
+      gpu::Gemm(q, st);
+      gpu::ActQuant(x->EH, c.expert_hidden, slots, c.expert_hidden, x->EH, c.expert_hidden, st);
+      q.m = w.e2;
+      q.x = x->EH;
+      q.ldx = c.expert_hidden;
+      q.out = x->EO;
+      q.ldo = c.latent;
+      q.x_div = 1;
+      q.epi = gpu::Epi::kBf16;
+      gpu::Gemm(q, st);
+    }
+    gpu::ExpertCombine(x->EO, x->IDS, x->WTS, T, c.top_k, c.latent, w.rnorm, c.norm_eps, x->EY, st);
+    gemv(w.up, x->EY, c.latent, x->RT, Dm, gpu::Epi::kBf16, false);
+    gemv(w.shared.w1, x->F, Dm, x->SH, c.expert_hidden, gpu::Epi::kRelu2Dense, false);
+    gemv(w.shared.w2, x->SH, c.expert_hidden, x->SO, Dm, gpu::Epi::kBf16, true);
+  }
+};
+}  // namespace
+
+void Engine::MtpPass(Session& s, int pos0, int T, bool full) {
+  const Config& c = cfg_;
+  Scratch* x = GetScratch(c, s.capacity);
+  const PassOps ops{c, x, stream_, T};
+  const MtpW& t = m_->mtp;
+  const int Dm = c.dim;
+  ops.gemv(t.linear, x->CAT, 2 * Dm, x->MS, Dm, gpu::Epi::kBf16, true);
+  gpu::WideStepArgs a;
+  a.S = x->MS;
+  a.streams = 1;
+  a.D = Dm;
+  a.eps = c.norm_eps;
+  a.reads = full ? 2 : 1;
+  a.out[0] = {t.one, t.attn_norm, x->A, false};
+  a.out[1] = {t.one, t.sc_norm, x->R, false};
+  gpu::WideStep(a, T, stream_);
+  ops.Dsa(t.dsa, s, c.n_dsa, pos0, !full);
+  if (!full) return;
+  a.u = x->M;
+  a.ret = a.wr = t.one;
+  a.reads = 1;
+  a.out[0] = {t.one, t.ffn_norm, x->F, true};
+  gpu::WideStep(a, T, stream_);
+  ops.Moe(t.moe);
+  a.u = x->RT;
+  a.u2 = x->SO;
+  a.out[0] = {t.one, t.out_norm, x->HM, false};
+  if (T != 1) throw std::logic_error("MtpPass: full passes are single rows");
+  gpu::WideStep(a, T, stream_);
+  ops.gemv(m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
+}
+
+void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify,
+                   const std::function<void(const BlockDump&)>& dump) {
+  const Config& c = cfg_;
+  Scratch* x = GetScratch(c, s.capacity);
+  hipStream_t st = stream_;
+  const PassOps ops{c, x, st, T};
+  const int Dm = c.dim, NS = c.streams;
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  const int P = C + c.gdp_heads * c.gdp_v;
+  const int pos0 = s.pos;
+  if (verify && (T > kMaxVerify || T > kGemvTokens)) throw std::logic_error("Chunk: verify rows");
+  Check(hipMemcpyAsync(x->TOK, tokens, T * 4, hipMemcpyHostToDevice, st), "tokens");
+  gpu::Embed(m_->emb, x->TOK, T, NS, Dm, x->S, st);
+  const bool want_hidden = logit_rows > 0 || mtp_;
+
+  // Residual-stream steps: each write is fused with the reads that follow it (WideStep).
+  auto step = [&](const bf16* u, const bf16* u2, const float* ret, const float* wr, std::size_t next) {
+    gpu::WideStepArgs a;
+    a.S = x->S;
+    a.streams = NS;
+    a.D = Dm;
+    a.eps = c.norm_eps;
+    a.u = u;
+    a.u2 = u2;
+    a.ret = ret;
+    a.wr = wr;
+    if (next < c.blocks.size()) {
+      const BlockW& nw = m_->blocks[next];
+      a.out[a.reads++] = {nw.attn.rf, nw.attn.norm, x->A, false};
+      if (c.blocks[next].ffn == Ffn::kMoe) a.out[a.reads++] = {nw.sc_rf, nw.sc_norm, x->R, false};
+    } else if (want_hidden) {
+      a.out[a.reads++] = {m_->ro_rf, m_->final_norm, x->HF, false};
+    }
+    gpu::WideStep(a, T, st);
   };
 
   step(nullptr, nullptr, nullptr, nullptr, 0);
@@ -753,68 +1057,21 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
     const BlockW& w = m_->blocks[bi];
     if (b.mixer == Mixer::kGdp) {
       const int slot = b.gdp_slot;
-      gemv_pair(w.gdp.qkvz, x->P, P, gpu::Epi::kBf16, w.gdp.db, x->DB, w.gdp.db.n, gpu::Epi::kBf16, x->A, Dm);
-      gpu::GdpConv(x->P, P, T, C, w.gdp.conv, s.conv[slot], x->Y, st);
+      ops.gemv_pair(w.gdp.qkvz, x->P, P, gpu::Epi::kBf16, w.gdp.db, x->DB, w.gdp.db.n, gpu::Epi::kBf16, x->A, Dm);
+      gpu::GdpConv(x->P, P, T, C, w.gdp.conv, s.conv[slot], x->Y, st,
+                   verify ? x->CHIST + static_cast<std::size_t>(slot) * (3 + kMaxVerify) * C : nullptr);
       gpu::GdpArgs ga{x->Y,       x->DB,       w.gdp.db.n, w.gdp.nexpA, w.gdp.dtb,  s.ssm[slot],
                       x->O,       T,           c.gdp_heads, c.gdp_k,    c.gdp_v,    c.gdp_updates,
                       1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
       ga.prep = x->GPREP;
+      if (verify)
+        ga.hist = x->GHIST +
+                  static_cast<std::size_t>(slot) * (kMaxVerify - 1) * c.gdp_heads * c.gdp_v * c.gdp_k;
       gpu::GdpRecurrence(ga, st);
       gpu::GdpGateNorm(x->O, x->P + C, P, T, c.gdp_heads, c.gdp_v, w.gdp.onorm, c.norm_eps, x->G, st);
-      gemv(w.gdp.wo, x->G, c.gdp_heads * c.gdp_v, x->M, Dm, gpu::Epi::kBf16, false);
+      ops.gemv(w.gdp.wo, x->G, c.gdp_heads * c.gdp_v, x->M, Dm, gpu::Epi::kBf16, false);
     } else {
-      const int slot = b.dsa_slot;
-      const int qd = c.n_heads * c.head_dim;
-      gemv(w.dsa.qkv, x->A, Dm, x->QKV, QKVW, gpu::Epi::kBf16, true);
-      gpu::KvStore(x->QKV + qd, QKVW, T, c.head_dim, s.kc[slot], s.ks[slot], pos0, st);
-      gpu::KvStore(x->QKV + qd + c.head_dim, QKVW, T, c.head_dim, s.vc[slot], s.vs[slot], pos0, st);
-      gpu::LayerNorm(x->A, Dm, T, Dm, w.dsa.qn_w, w.dsa.qn_b, c.idx_eps, x->LNA, Dm, st);
-      gemv(w.dsa.wqb, x->LNA, Dm, x->QI, c.idx_heads * c.idx_dim, gpu::Epi::kBf16, true);
-      const int kw = c.idx_dim + c.idx_heads;
-      gemv(w.dsa.kwp, x->A, Dm, x->KW, kw, gpu::Epi::kBf16, false);
-      gpu::LayerNorm(x->KW, kw, T, c.idx_dim, w.dsa.kn_w, w.dsa.kn_b, c.idx_eps, x->KI, c.idx_dim, st);
-      gpu::IndexerKeyStore(x->KI, c.idx_dim, T, c.idx_dim, s.ic[slot], s.is[slot], pos0, st);
-      const float wscale = 1.0f / std::sqrt(static_cast<float>(c.idx_dim)) / std::sqrt(static_cast<float>(c.idx_heads));
-      gpu::IndexerQuery(x->QI, c.idx_heads * c.idx_dim, x->KW + c.idx_dim, kw, T, c.idx_heads, c.idx_dim, wscale,
-                        x->Q8, x->WEFF, x->Q16, st);
-      gpu::IdxArgs ia{};
-      ia.q8 = x->Q8;
-      ia.q16 = x->Q16;
-      ia.w_eff = x->WEFF;
-      ia.codes = s.ic[slot];
-      ia.scales = s.is[slot];
-      ia.T = T;
-      ia.pos0 = pos0;
-      ia.topk = c.idx_topk;
-      ia.hist = x->IHIST;
-      ia.prefix = x->IPREFIX;
-      ia.need = x->INEED;
-      ia.above = x->IABOVE;
-      ia.ties = x->ITIES;
-      ia.words = x->iwords;
-      ia.sel = x->ISEL;
-      ia.stored = x->ISCORES;
-      ia.stored_ld = static_cast<std::size_t>(s.capacity);
-      gpu::IndexerTopK(ia, st);
-      gpu::AttnRowsArgs ar{};
-      ar.q = x->QKV;
-      ar.ldq = QKVW;
-      ar.H = c.n_heads;
-      ar.D = c.head_dim;
-      ar.T = T;
-      ar.pos0 = pos0;
-      ar.topk = c.idx_topk;
-      ar.kc = s.kc[slot];
-      ar.ks = s.ks[slot];
-      ar.vc = s.vc[slot];
-      ar.vs = s.vs[slot];
-      ar.sel = x->ISEL;
-      ar.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
-      ar.partial = x->APART;
-      ar.out = x->AO;
-      ar.ldo = qd;
-      gpu::AttentionRows(ar, st);
-      gemv(w.dsa.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
+      ops.Dsa(w.dsa, s, b.dsa_slot, pos0, false);
     }
     if (b.ffn == Ffn::kNone) {
       step(x->M, nullptr, w.attn.ret, w.attn.wr, bi + 1);
@@ -834,66 +1091,11 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
     }
 
     if (b.ffn == Ffn::kDense) {
-      gemv(w.dense.w1, x->F, Dm, x->H, c.hidden, gpu::Epi::kRelu2Dense, false);
-      gemv(w.dense.w2, x->H, c.hidden, x->U, Dm, gpu::Epi::kBf16, true);
+      ops.gemv(w.dense.w1, x->F, Dm, x->H, c.hidden, gpu::Epi::kRelu2Dense, false);
+      ops.gemv(w.dense.w2, x->H, c.hidden, x->U, Dm, gpu::Epi::kBf16, true);
       step(x->U, nullptr, w.ffn.ret, w.ffn.wr, bi + 1);
     } else if (b.ffn == Ffn::kMoe) {
-      gemv_pair(w.moe.gate, x->LG, c.n_experts, gpu::Epi::kF32, w.moe.down, x->Z, c.latent, gpu::Epi::kBf16, x->R,
-                Dm);
-      gpu::Router(x->LG, T, c.n_experts, w.moe.bias, c.top_k, c.routed_scale, x->IDS, x->WTS, st);
-      if (T <= kGemvTokens) {
-        gpu::GemvArgs g;
-        g.m = w.moe.e1;
-        g.x = x->Z;
-        g.ldx = c.latent;
-        g.out = x->EH;
-        g.ldo = c.expert_hidden;
-        g.ids = x->IDS;
-        g.slots = T * c.top_k;
-        g.x_div = c.top_k;
-        g.act_quant = true;
-        g.xq = x->XQ;
-        g.epi = gpu::Epi::kRelu2Expert;
-        gpu::Gemv(g, st);
-        g.m = w.moe.e2;
-        g.x = x->EH;
-        g.ldx = c.expert_hidden;
-        g.out = x->EO;
-        g.ldo = c.latent;
-        g.x_div = 1;
-        g.epi = gpu::Epi::kBf16;
-        gpu::Gemv(g, st);
-      } else {
-        const int slots = T * c.top_k;
-        gpu::ExpertPlan(x->IDS, slots, c.n_experts, x->ORDER, x->WORK, x->NWORK, st);
-        gpu::ActQuant(x->Z, c.latent, T, c.latent, x->XQ, c.latent, st);
-        gpu::GemmArgs q;
-        q.m = w.moe.e1;
-        q.x = x->XQ;
-        q.ldx = c.latent;
-        q.out = x->EH;
-        q.ldo = c.expert_hidden;
-        q.order = x->ORDER;
-        q.work = x->WORK;
-        q.work_count = x->NWORK;
-        q.max_work = gpu::MaxExpertWork(slots, c.n_experts);
-        q.x_div = c.top_k;
-        q.epi = gpu::Epi::kRelu2Expert;
-        gpu::Gemm(q, st);
-        gpu::ActQuant(x->EH, c.expert_hidden, slots, c.expert_hidden, x->EH, c.expert_hidden, st);
-        q.m = w.moe.e2;
-        q.x = x->EH;
-        q.ldx = c.expert_hidden;
-        q.out = x->EO;
-        q.ldo = c.latent;
-        q.x_div = 1;
-        q.epi = gpu::Epi::kBf16;
-        gpu::Gemm(q, st);
-      }
-      gpu::ExpertCombine(x->EO, x->IDS, x->WTS, T, c.top_k, c.latent, w.moe.rnorm, c.norm_eps, x->EY, st);
-      gemv(w.moe.up, x->EY, c.latent, x->RT, Dm, gpu::Epi::kBf16, false);
-      gemv(w.moe.shared.w1, x->F, Dm, x->SH, c.expert_hidden, gpu::Epi::kRelu2Dense, false);
-      gemv(w.moe.shared.w2, x->SH, c.expert_hidden, x->SO, Dm, gpu::Epi::kBf16, true);
+      ops.Moe(w.moe);
       step(x->RT, x->SO, w.ffn.ret, w.ffn.wr, bi + 1);
     }
     if (dump) {
@@ -911,16 +1113,21 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       dump(d);
     }
   }
-  if (want_logits) {  // HF was read by the last block's step
-    gpu::GemvArgs g;
-    g.m = m_->head;
-    g.x = x->HF + static_cast<std::size_t>(T - 1) * Dm;
-    g.ldx = Dm;
-    g.out = x->LOGITS;
-    g.ldo = c.vocab;
-    g.tokens = 1;
-    g.epi = gpu::Epi::kF32;
-    gpu::Gemv(g, st);
+  if (logit_rows) {  // HF was read by the last block's step
+    const int first = T - logit_rows;
+    ops.gemv(m_->head, x->HF + static_cast<std::size_t>(first) * Dm, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false,
+             logit_rows);
+  }
+  if (mtp_) {
+    // MTP row r: token r with the trunk's hidden state at r - 1 (HP for the first row).
+    const MtpW& t = m_->mtp;
+    gpu::RmsNormRows(m_->emb, Dm, x->TOK, T, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
+    gpu::RmsNormRows(x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
+    if (T > 1)
+      gpu::RmsNormRows(x->HF, Dm, nullptr, T - 1, Dm, t.norm_h, c.norm_eps, x->CAT + 3 * Dm, 2 * Dm, st);
+    Check(hipMemcpyAsync(x->HP, x->HF + static_cast<std::size_t>(T - 1) * Dm, Dm * 2, hipMemcpyDeviceToDevice, st),
+          "mtp");
+    MtpPass(s, pos0, T, false);
   }
   s.pos += T;
 }

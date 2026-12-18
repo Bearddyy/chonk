@@ -1,7 +1,8 @@
 // Runs the GPU engine on token ids, greedy-generates, and optionally dumps every block for comparison with the
 // CPU reference (ref/compare_dumps.py).
 // Usage: nemochonk_probe <model_dir> --tokens 1,2,3 [--gen N] [--dump DIR] [--gdp-bf16] [--head-bf16] [--ctx N]
-//        [--prefill-chunk N] [--logits FILE]
+//        [--prefill-chunk N] [--logits FILE] [--mtp DRAFTS] [--no-mtp]
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string dir = argv[1], dump_dir, logits_file, teacher_file;
+  int mtp = 0;  // greedy speculative decode with this many MTP drafts per step
   std::vector<std::int32_t> tokens;
   int gen = 0, ctx = 8192;
   std::size_t prefill_chunk = 8;
@@ -70,6 +72,10 @@ int main(int argc, char** argv) {
       logits_file = next();
     } else if (a == "--gdp-bf16") {
       opt.gdp_bf16 = true;
+    } else if (a == "--mtp") {
+      mtp = std::stoi(next());
+    } else if (a == "--no-mtp") {
+      opt.mtp = false;
     } else if (a == "--head-bf16") {
       opt.head_bf16 = true;
     } else {
@@ -125,7 +131,55 @@ int main(int argc, char** argv) {
       std::ofstream f(logits_file, std::ios::binary);
       f.write(reinterpret_cast<const char*>(logits.data()), logits.size() * 4);
     }
-    for (int g = 0; g < gen; ++g) {
+    std::size_t rounds = 0, drafted = 0, accepted_total = 0;
+    double t_draft = 0, t_verify = 0;
+    std::vector<float> vl;
+    while (mtp > 0 && static_cast<int>(out.size()) < gen) {
+      const std::int32_t t0 = e.Greedy(logits);
+      out.push_back(t0);
+      if (t0 == 2) break;
+      const int n = std::min({mtp, gen - static_cast<int>(out.size()), s->capacity - s->pos - 1});
+      if (n < 1) {
+        e.Forward(*s, {t0}, &logits);
+        continue;
+      }
+      std::int32_t d[Engine::kMaxVerify];
+      std::int32_t cand[Engine::kMaxVerify] = {t0};
+      const auto a0 = std::chrono::steady_clock::now();
+      e.Draft(*s, t0, n, d);
+      const auto a1 = std::chrono::steady_clock::now();
+      for (int k = 0; k < n; ++k) cand[k + 1] = d[k];
+      vl.resize(static_cast<std::size_t>(Engine::kMaxVerify) * e.Cfg().vocab);
+      e.Verify(*s, std::span<const std::int32_t>(cand, n + 1), vl.data());
+      t_draft += std::chrono::duration<double>(a1 - a0).count();
+      t_verify += std::chrono::duration<double>(std::chrono::steady_clock::now() - a1).count();
+      int acc = 0;
+      bool eos = false;
+      for (int k = 0; k < n; ++k) {
+        const float* row = vl.data() + static_cast<std::size_t>(k) * e.Cfg().vocab;
+        const auto target = static_cast<std::int32_t>(std::max_element(row, row + e.Cfg().vocab) - row);
+        if (target != d[k]) break;
+        out.push_back(d[k]);
+        ++acc;
+        if (d[k] == 2) {
+          eos = true;
+          break;
+        }
+      }
+      e.Commit(*s, acc + 1);
+      logits.assign(vl.begin() + static_cast<std::ptrdiff_t>(acc) * e.Cfg().vocab,
+                    vl.begin() + static_cast<std::ptrdiff_t>(acc + 1) * e.Cfg().vocab);
+      ++rounds;
+      drafted += n;
+      accepted_total += acc;
+      if (eos) break;
+    }
+    if (mtp > 0 && rounds)
+      std::fprintf(stderr, "mtp: %zu rounds, %zu/%zu drafts accepted (%.1f%%), %.2f tokens/round; draft %.1f ms, "
+                   "verify+commit %.1f ms per round\n",
+                   rounds, accepted_total, drafted, 100.0 * accepted_total / drafted,
+                   static_cast<double>(out.size()) / rounds, 1e3 * t_draft / rounds, 1e3 * t_verify / rounds);
+    for (int g = 0; mtp == 0 && g < gen; ++g) {
       const std::int32_t next = e.Greedy(logits);
       out.push_back(next);
       if (next == 2) break;

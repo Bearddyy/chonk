@@ -521,10 +521,11 @@ void GemvRows(const GemvArgs& a, hipStream_t stream) {
   // Tuned with nemochonk_gemv_bench (cold weights, gfx1151): short rows (< 32 groups, lanes idle) take two rows
   // per wave; long rows (>= 128 groups) four groups in flight per lane, or, when rows are few, split over four waves;
   // several tokens two rows, one group.
+  // u and s set the summation order: several tokens use the one-token values, so a row's result does not depend
+  // on how many rows run with it (MTP verify passes match single-token decode bit for bit).
   int r = 1, u = 1, s = 1;
-  if (T > 1) r = 2;
-  else if (groups < 32) r = 2;
-  else if (groups >= 128) {
+  if (T > 1 || groups < 32) r = 2;
+  if (groups >= 128) {
     if (rows < 6144) s = 4;
     else u = 4;
   }
@@ -1204,6 +1205,18 @@ __global__ void RmsF32Kernel(const float* x, int D, const bf16* w, float eps, bf
   for (int i = threadIdx.x; i < D; i += blockDim.x) out[static_cast<std::size_t>(t) * D + i] = ToBf(r[i] * s * Bf(w[i]));
 }
 
+__global__ void RmsRowsKernel(const bf16* x, int ldx, const std::int32_t* ids, int D, const bf16* w, float eps,
+                              bf16* out, int ldo) {
+  __shared__ float scratch[32];
+  const int t = blockIdx.x;
+  const bf16* r = x + static_cast<std::size_t>(ids ? ids[t] : t) * ldx;
+  float ss = 0.0f;
+  for (int i = threadIdx.x; i < D; i += blockDim.x) ss += Bf(r[i]) * Bf(r[i]);
+  const float s = rsqrtf(BlockSum(ss, scratch) / static_cast<float>(D) + eps);
+  for (int i = threadIdx.x; i < D; i += blockDim.x)
+    out[static_cast<std::size_t>(t) * ldo + i] = ToBf(Bf(r[i]) * s * Bf(w[i]));
+}
+
 __global__ void LayerNormKernel(const bf16* x, int ldx, int D, const bf16* w, const bf16* b, float eps, bf16* out,
                                 int ldo) {
   __shared__ float scratch[32];
@@ -1224,10 +1237,15 @@ __global__ void LayerNormKernel(const bf16* x, int ldx, int D, const bf16* w, co
 
 // ---------------------------------------------------------------- GDP
 
-__global__ void GdpConvKernel(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* state, bf16* y) {
+__global__ void GdpConvKernel(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* state, bf16* y,
+                              bf16* hist) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   float s0 = Bf(state[c]), s1 = Bf(state[C + c]), s2 = Bf(state[2 * C + c]);
+  if (hist) {
+    for (int j = 0; j < 3; ++j) hist[static_cast<std::size_t>(j) * C + c] = state[j * C + c];
+    for (int t = 0; t < T; ++t) hist[static_cast<std::size_t>(3 + t) * C + c] = proj[static_cast<std::size_t>(t) * ldp + c];
+  }
   const float w0 = cw[c * 4], w1 = cw[c * 4 + 1], w2 = cw[c * 4 + 2], w3 = cw[c * 4 + 3];
   for (int t = 0; t < T; ++t) {
     const float x = Bf(proj[static_cast<std::size_t>(t) * ldp + c]);
@@ -1319,6 +1337,11 @@ __global__ __launch_bounds__(256) void GdpRecurrenceKernel(GdpArgs a) {
     o += __shfl_xor(o, 1, 32);
     o += __shfl_xor(o, 2, 32);
     if ((tid & 3) == 0) a.out[static_cast<std::size_t>(t) * H * V + h * V + r] = ToBf(o);
+    if (a.hist && t + 1 < a.T) {
+      float* hs = a.hist + (static_cast<std::size_t>(t) * H + h) * V * K + r * K + c0;
+#pragma unroll
+      for (int i = 0; i < 32; ++i) hs[i] = S[i];
+    }
     __syncthreads();
   }
 #pragma unroll
@@ -2425,8 +2448,15 @@ void LayerNorm(const bf16* x, int ldx, int T, int D, const bf16* w, const bf16* 
   LAUNCH_CHECK("LayerNorm");
 }
 
-void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* conv_state, bf16* y, hipStream_t stream) {
-  GdpConvKernel<<<(C + 255) / 256, 256, 0, stream>>>(proj, ldp, T, C, cw, conv_state, y);
+void RmsNormRows(const bf16* x, int ldx, const std::int32_t* ids, int T, int D, const bf16* w, float eps, bf16* out,
+                 int ldo, hipStream_t stream) {
+  RmsRowsKernel<<<T, 256, 0, stream>>>(x, ldx, ids, D, w, eps, out, ldo);
+  LAUNCH_CHECK("RmsNormRows");
+}
+
+void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* conv_state, bf16* y, hipStream_t stream,
+             bf16* hist) {
+  GdpConvKernel<<<(C + 255) / 256, 256, 0, stream>>>(proj, ldp, T, C, cw, conv_state, y, hist);
   LAUNCH_CHECK("GdpConv");
 }
 
@@ -2436,7 +2466,7 @@ void GdpRecurrence(const GdpArgs& a, hipStream_t stream) {
     const char* e = std::getenv("NEMOCHONK_GDP_ROWS_FROM");  // tokens from which the two-step path is used
     return e ? std::atoi(e) : 16;
   }();
-  if (a.prep && a.T >= rows_from) {
+  if (a.prep && a.T >= rows_from && !a.hist) {
     GdpPrepKernel<<<dim3(a.T, a.H), 128, 0, stream>>>(a);
     GdpRowsKernel<<<dim3(a.H, a.V / 8), 32, 0, stream>>>(a);
     LAUNCH_CHECK("GdpRecurrence");

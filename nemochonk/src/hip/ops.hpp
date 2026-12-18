@@ -131,9 +131,15 @@ void RmsNormF32(const float* x, int T, int D, const bf16* w, float eps, bf16* ou
 void LayerNorm(const bf16* x, int ldx, int T, int D, const bf16* w, const bf16* b, float eps, bf16* out, int ldo,
                hipStream_t stream);
 
+// out[t] = bf16(RMSNorm(x[r]) * w) with r = ids ? ids[t] : t; rows of x every ldx, of out every ldo.
+void RmsNormRows(const bf16* x, int ldx, const std::int32_t* ids, int T, int D, const bf16* w, float eps, bf16* out,
+                 int ldo, hipStream_t stream);
+
 // GDP. proj [T][ldp]: q|k|v|z|... ; conv over the first C = q+k+v channels with state [conv-1][C].
+// hist, if set, receives [3 + T][C]: the old state rows then the T inputs, so rows [a, a + 3) are the state after
+// the first a tokens.
 void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw /*[C][4]*/, bf16* conv_state,
-             bf16* y /*[T][C]*/, hipStream_t stream);
+             bf16* y /*[T][C]*/, hipStream_t stream, bf16* hist = nullptr);
 struct GdpArgs {
   const bf16* y;      // [T][C] conv output: q [H*K] | k [H*U*K] | v [H*U*V]
   const bf16* db;     // [T][ldd] decay logits [H] then beta logits [H*U]
@@ -145,6 +151,7 @@ struct GdpArgs {
   int T, H, K, V, U;
   float q_scale;
   void* prep = nullptr;  // optional [T][H] kGdpPrepBytes scratch: enables the parallel prefill path
+  float* hist = nullptr;  // optional [T - 1][H][V][K]: the state after each token but the last (verify rollback)
 };
 inline constexpr std::size_t kGdpPrepBytes = 1296;  // per token and head (K = 128, U = 3)
 void GdpRecurrence(const GdpArgs& a, hipStream_t stream);

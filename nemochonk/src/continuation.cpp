@@ -141,7 +141,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Engine> engine, std::ui
     add(Part::kConv, 0, 2 * static_cast<std::size_t>(c.gdp_conv - 1) * conv_channels, i);
   }
   const std::size_t scale_groups = c.head_dim / 128;
-  for (int i = 0; i < c.n_dsa; ++i) {
+  for (int i = 0; i < engine_->DsaSlots(); ++i) {  // the trunk's, then the MTP layer's rows
     add(Part::kKeyCodes, c.head_dim, 0, i);
     add(Part::kKeyScales, 4 * scale_groups, 0, i);
     add(Part::kValueCodes, c.head_dim, 0, i);

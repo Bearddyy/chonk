@@ -24,6 +24,7 @@ struct LoadOptions {
   bool gdp_bf16 = false;    // keep GDP projections in BF16 (as Mistral) instead of Q8_0
   bool head_bf16 = false;   // keep the LM head in BF16
   std::string cache_dir;    // converted-weight cache; empty disables it
+  bool mtp = true;          // load the MTP head and keep its rows (speculative decoding)
   bool verbose = true;
 };
 
@@ -62,7 +63,9 @@ struct Session {
   int capacity = 0;
   std::vector<float*> ssm;          // per GDP slot [H][V][K]
   std::vector<gpu::bf16*> conv;     // per GDP slot [3][C]
-  std::vector<std::uint8_t*> kc, vc, ic;  // per DSA slot: K, V codes [cap][256]; indexer key codes [cap][128]
+  // Per DSA slot (the trunk's, then the MTP layer's when loaded): K, V codes [cap][256]; indexer key codes
+  // [cap][128]. MTP row r holds the MTP layer's keys for token r and the trunk's hidden state at r - 1.
+  std::vector<std::uint8_t*> kc, vc, ic;
   std::vector<float*> ks, vs, is;   // scales: [cap][2], [cap][2], [cap]
   DeviceAlloc mem;
 };
@@ -94,14 +97,35 @@ class Engine {
   void BeginRestore(Session& s);
   void FinishRestore(Session& s, std::uint32_t pos);
   [[nodiscard]] std::int32_t Greedy(const std::vector<float>& logits) const;
+
+  // Speculative decoding with the MTP head (HasMtp). Rows verified per step: the next token and its drafts.
+  static constexpr int kMaxVerify = 4;
+  [[nodiscard]] bool HasMtp() const { return mtp_; }
+  [[nodiscard]] int DsaSlots() const { return cfg_.n_dsa + (mtp_ ? 1 : 0); }
+  // Drafts n (1..kMaxVerify - 1) tokens to follow t0, the token at s.pos (not yet run), into drafts. With pick
+  // empty, greedily on the device; else pick(logits of draft k: vocab floats on the host, k) chooses each.
+  // Writes MTP rows s.pos .. s.pos + n - 1 (past the frontier); the session does not advance.
+  void Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
+             const std::function<std::int32_t(const float*, int)>& pick = {});
+  // Runs tokens (1..kMaxVerify) at s.pos and writes the logits of every row ([T][vocab], host). The session stays
+  // incoherent until Commit keeps the first `accepted` (1..T) of them; nothing else may run in between.
+  void Verify(Session& s, std::span<const std::int32_t> tokens, float* logits);
+  void Commit(Session& s, int accepted);
   [[nodiscard]] std::size_t WeightBytes() const;
   // Checkpoint identity and the weight formats: what makes two engines compute the same state.
   [[nodiscard]] const std::string& Identity() const { return identity_; }
 
  private:
-  void Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logits,
+  // logit_rows: 0, 1 (the last row) or T (every row). verify keeps per-token GDP state for Commit.
+  void Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify,
              const std::function<void(const BlockDump&)>& dump);
+  // The MTP layer over T rows at pos0 whose input rows the caller has put in scratch. full: through the head
+  // (logits of the last row, its hidden state); else only the rows' keys.
+  void MtpPass(Session& s, int pos0, int T, bool full);
+  void MtpFrontierHidden(Session& s);
   Config cfg_;
+  bool mtp_ = false;
+  int verify_pos_ = -1, verify_rows_ = 0;
   std::string identity_;
   std::unique_ptr<Model> m_;
   hipStream_t stream_ = nullptr;

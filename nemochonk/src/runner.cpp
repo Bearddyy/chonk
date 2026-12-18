@@ -2,6 +2,7 @@
 #include "runner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <limits>
 #include <gufo/ext/component_cache_resources.hpp>
@@ -48,6 +49,7 @@ class State final : public ext::TextRunnerState {
       : session(&session), logits(vocab), adapter_(&adapter), slot_(&slot) {}
   Session* session;
   std::vector<float> logits;
+  std::vector<float> verify_logits;  // [Engine::kMaxVerify][vocab]
   bool logits_ready{};
   // Tool-call framing of the current reply (see kEndCall).
   bool in_call{}, ended{};
@@ -96,10 +98,10 @@ std::string ArgumentsJson(const ext::ChatMessage::ToolCall& call) {
 
 class Runner final : public ext::HipTextModelRunner {
  public:
-  Runner(std::shared_ptr<Engine> engine, std::unique_ptr<Tekken> tok, std::uint32_t context)
-      : engine_(std::move(engine)), tok_(std::move(tok)), ctl_(*tok_), context_(context) {
+  Runner(std::shared_ptr<Engine> engine, std::unique_ptr<Tekken> tok, std::uint32_t context, int drafts)
+      : engine_(std::move(engine)), tok_(std::move(tok)), ctl_(*tok_), context_(context), drafts_(drafts) {
     const std::string identity = "schema=gufo-text-continuation-v2\nmodel_kind=nemochonk\n" + engine_->Identity() +
-                                 "state_abi=nemochonk-v1\ntokenizer=tekken-" + tok_->Version() +
+                                 "state_abi=nemochonk-v2\ntokenizer=tekken-" + tok_->Version() +
                                  "\nchat_template=mistral-v15\ncontext_tokens=" + std::to_string(context_) + "\n";
     identity_.assign(identity.begin(), identity.end());
     // Control-token spellings, longest first, for TokenizeControl.
@@ -132,11 +134,12 @@ class Runner final : public ext::HipTextModelRunner {
   }
   ext::TextRunnerDescriptor Descriptor() const override {
     return {.model_id = "NemoChonk-Nano-95B-A7B-Preview",
-            .state_abi = "nemochonk-v1",
+            .state_abi = "nemochonk-v2",
             .max_context = context_,
             .capabilities = {.incremental_prefill = true,
                              .final_token_advance_required = true,
                              .incremental_text_is_exact = true,
+                             .multi_token_decode = drafts_ > 0,
                              .prefix_reuse = true,
                              .partial_prefill_retention = true},
             .sampling_defaults = SamplingDefaults(),
@@ -264,6 +267,103 @@ class Runner final : public ext::HipTextModelRunner {
     engine_->Forward(*s.session, std::span<const std::int32_t>(&id, 1), s.logits.data());
     s.logits_ready = true;
   }
+  // MTP speculative step: the next token, up to drafts_ drafts from the MTP head, one verify pass over them, and
+  // standard speculative acceptance (exact for greedy and for sampling). The host accepts the returned tokens;
+  // this works on a copy of the sampler and publishes only its draw state.
+  ext::TextDecodeStep DecodeStep(ext::TextRunnerState& state, std::size_t max_tokens,
+                                 sampling::SamplerState& sampler) const override {
+    auto& s = Get(state);
+    Session& ss = *s.session;
+    const int room = ss.capacity - ss.pos;
+    if (drafts_ == 0 || max_tokens < 2 || s.in_call || s.ended || room < 2)
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    const std::size_t vocab = static_cast<std::size_t>(engine_->Cfg().vocab);
+    sampling::SamplerState work = sampler;
+    ext::TextDecodeStep step;
+    auto first = SelectNext(state, work);
+    step.stop = first.stop;
+    if (first.stop) {
+      step.terminal_logprobs = std::move(first.logprobs);
+      sampler.CopyDrawStateFrom(work);
+      return step;
+    }
+    const auto t0 = first.token;
+    step.selections.push_back(std::move(first));
+    const int n = std::min<int>({drafts_, static_cast<int>(std::min<std::size_t>(max_tokens - 1, 64)), room - 1});
+    if (s.in_call || s.ended || n < 1) {
+      sampler.CopyDrawStateFrom(work);
+      Advance(state, t0);
+      return step;
+    }
+    work.Accept(t0);
+    const bool greedy = !work.config().uses_random_sampling() || work.ForcedToken().has_value();
+    std::array<std::int32_t, Engine::kMaxVerify> cand{};
+    cand[0] = static_cast<std::int32_t>(t0);
+    std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
+    if (greedy) {
+      engine_->Draft(ss, cand[0], n, cand.data() + 1);
+    } else {
+      auto ds = work.WithoutConstraint();
+      engine_->Draft(ss, cand[0], n, cand.data() + 1, [&](const float* l, int k) {
+        q[k] = ds.Distribution(std::span<const float>(l, vocab));
+        const auto d = q[k].Sample(ds.mutable_rng_state());
+        ds.Accept(d);
+        return static_cast<std::int32_t>(d);
+      });
+    }
+    const int T = n + 1;
+    s.verify_logits.resize(Engine::kMaxVerify * vocab);
+    engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data());
+    constexpr float kMasked = -std::numeric_limits<float>::infinity();
+    int accepted = 0;
+    for (int k = 0; k < n; ++k) {
+      float* row = s.verify_logits.data() + k * vocab;
+      row[kEndCall] = row[kNextCall] = kMasked;  // not in a call (a call opening ends the step)
+      const std::span<const float> vr(row, vocab);
+      const auto d = static_cast<TextRunnerToken>(cand[k + 1]);
+      if (greedy) {
+        auto probe = work;
+        if (probe.Sample(vr) != d) break;
+        work = std::move(probe);
+      } else {
+        const auto p = work.Distribution(vr);
+        const double pp = p.probability(d), qp = q[k].probability(d);
+        if (!(qp > 0.0 && work.Uniform() * qp < pp)) {
+          std::vector<sampling::TokenId> ids;
+          std::vector<float> probs;
+          for (const auto& e : q[k].entries()) {
+            ids.push_back(e.token);
+            probs.push_back(static_cast<float>(e.value));
+          }
+          work.DeferSample(p.SampleResidual(ids, probs, work.mutable_rng_state()));
+          break;
+        }
+      }
+      if (state.stop_at_eos() && d == ctl_.eos) {
+        step.stop = true;
+        step.terminal_logprobs = sampling::CollectLogprobs(vr, d, work.config().logprobs);
+        break;
+      }
+      step.selections.push_back({.stop = false,
+                                 .token = d,
+                                 .piece = std::string(Piece(d)),
+                                 .logprobs = sampling::CollectLogprobs(vr, d, work.config().logprobs)});
+      work.Accept(d);
+      ++accepted;
+      if (d == ctl_.tool_calls) {
+        s.in_call = true;
+        break;
+      }
+    }
+    engine_->Commit(ss, accepted + 1);
+    std::copy_n(s.verify_logits.data() + accepted * vocab, vocab, s.logits.data());
+    s.logits_ready = true;
+    sampler.CopyDrawStateFrom(work);
+    step.draft_rounds = 1;
+    step.draft_tokens = static_cast<std::size_t>(n);
+    step.draft_accepted_tokens = static_cast<std::size_t>(accepted);
+    return step;
+  }
   std::size_t CheckpointPosition(const ext::TextRunnerState& state) const override {
     return static_cast<std::size_t>(Get(state).session->pos);
   }
@@ -315,6 +415,7 @@ class Runner final : public ext::HipTextModelRunner {
   std::unique_ptr<Tekken> tok_;
   ControlTokens ctl_;
   std::uint32_t context_;
+  int drafts_;  // MTP drafts per step; 0 decodes one token per step
   gufo::cache::Identity identity_;
   std::vector<std::pair<std::string, TokenId>> controls_;
 };
@@ -327,8 +428,19 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(const gufo::ext::TextRu
     if (error) *error = "nemochonk: " + std::move(message);
     return nullptr;
   };
-  if (options.speculative.backend != gufo::ext::TextSpeculativeBackend::kDisabled)
-    return fail("speculative decoding is not supported yet");
+  // MTP (the checkpoint's own head) drafts by default; --speculative off or NEMOCHONK_MTP=0 turns it off.
+  int drafts = Engine::kMaxVerify - 1;
+  switch (options.speculative.backend) {
+    case gufo::ext::TextSpeculativeBackend::kDisabled:
+      if (options.speculative.off) drafts = 0;
+      break;
+    case gufo::ext::TextSpeculativeBackend::kMtp:
+      drafts = static_cast<int>(std::clamp<std::uint32_t>(options.speculative.max_draft_tokens, 1,
+                                                          Engine::kMaxVerify - 1));
+      break;
+    default: return fail("only --speculative mtp is supported");
+  }
+  if (const char* v = std::getenv("NEMOCHONK_MTP"); v && *v) drafts = std::clamp(std::atoi(v), 0, Engine::kMaxVerify - 1);
   if (options.lora.Requested()) return fail("adapters are not supported");
   try {
     std::string err;
@@ -338,11 +450,13 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(const gufo::ext::TextRu
     // Temporary switch until the quality comparison decides the default (NOTES.md).
     if (const char* v = std::getenv("NEMOCHONK_BF16"); v && *v == '1') lo.gdp_bf16 = lo.head_bf16 = true;
     lo.verbose = false;
+    lo.mtp = drafts > 0;
     auto engine = std::make_shared<Engine>(options.model_path, lo);
     const auto native = static_cast<std::uint32_t>(engine->Cfg().max_positions);
     const std::uint32_t context = options.max_context ? options.max_context : std::min(native, kDefaultContext);
     if (context < 2 || context > native) return fail("context must be 2.." + std::to_string(native));
-    return std::make_shared<Runner>(std::move(engine), std::move(tok), context);
+    if (!engine->HasMtp()) drafts = 0;
+    return std::make_shared<Runner>(std::move(engine), std::move(tok), context, drafts);
   } catch (const std::exception& e) {
     return fail(e.what());
   }

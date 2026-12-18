@@ -447,3 +447,10 @@ Tokens are identical to plain greedy in all four runs.
 - deploy/llama-swap-nemochonk.yaml: an entry in the same style as the user's gufo flash entries.
 - Tested: pin, then nemochonk.sh with CONTEXT=65536. /health returned 200 after ~28 s, ss shows 127.0.0.1:8095 only, chat completion OK, podman stop OK.
 - Model id: NemoChonk-Nano-95B-A7B-Preview.
+
+### llama-swap integration (2026-12-18, user-approved)
+- Added `general-nemochonk-nano` to ~/repos/llama-swap/config.yaml: a models entry plus membership in the `llm` swap group. Backup: config.yaml.bak-20261218.
+- It runs dist/gufo through podman with the chonk-nix volume read-only, host port 127.0.0.1:${PORT}, -c 1048576, -j 1.
+- Restarted the llama-swap user service. First request: load plus answer in 27 s, decode 50 tok/s.
+- To deploy a new build: deploy/pin.sh, then unload the model in llama-swap (curl 127.0.0.1:8080/unload).
+- Before benchmarking from ~/repos/chonk, unload first (two copies would not fit in memory).

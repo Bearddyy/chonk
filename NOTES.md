@@ -371,3 +371,15 @@ A single pass that collects the keys tied on the 16-bit prefix into a list, then
 It picked exactly the same tokens (0 differences in all 3 cases, including the forced-overflow case) but was slower:
 4096@60K 114.7 vs 95.3 ms, 512@300K 99.1 vs 82.5 ms, 256@20K 2.6 vs 2.0 ms.
 Reverted. The patch is kept at build/idx_cand_path.patch (gitignored).
+
+### Expert grouping in verify (tried 2026-12-18, rejected)
+- One block per distinct expert served all of that expert's verify slots, using `group_k` and wave ballots in GemvBody.
+- Tokens were identical to plain greedy, and the outputs bit-identical in the bench (`--verify T share`).
+- Real verify rounds (short prompt, 3 drafts) average 28 distinct experts per 40 slots.
+- The ungrouped kernel already gets cache hits on repeated experts within a launch: 271 GB/s effective, above the DRAM roof.
+- Bench at 25/40 distinct:
+  - e1 (4096x768): grouped never faster; best 261 us vs 239 us ungrouped.
+  - e2 (768x4096): best 225 us vs 245 us (R=1 U=4), ~0.6 ms per round over 28 layers.
+- End to end, grouped verify+commit was 47.6 ms vs 43.0 ms per round.
+- Also tried: decoding each weight group once for all T tokens (RawDecode + Dot32). It was slower: 44.6 vs 43.0 ms per round.
+- Both reverted; the patch is at build/expert_group.patch.

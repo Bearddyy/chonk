@@ -651,3 +651,22 @@ User asked to work the open single-stream speed-ups, biggest first. Findings (th
   dense GEMV +2 ms, rest small. Expert reads are the row cost; grouping was already tried (rejected above).
 - Conclusion: lossless single-stream decode is within ~5-8% of this box's limit for these bytes. Remaining:
   kernel fusion (ActQuant 128/round, GemvPair for T>1 saves ~60 launches, router/combine), indexer at depth.
+
+## Indexer speed-ups (2026-12-18, commit e0c8e00, exact)
+- Score kernel (IdxPassKernel kScores): scores staged in an LDS tile, written row by row (was 8 of 32 lanes
+  scattered over 4 rows per store): 20.4 -> 13.5 ms per 256-row block at 900K.
+- Row-group template NJ (4-row groups per tile; 1 for T <= 4, 2 for T <= 8): decode/verify scores 0.58 -> 0.42 ms
+  at 3 x 524K.
+- Tie pairs (IdxArgs::list2_count, engine ILCOUNT second half; NEMOCHONK_IDX_PAIRS=0 disables): digit 2 marks
+  keys above the 16-bit prefix and copies the ties as (index, key) pairs after the row's list (if 3*count+2 <=
+  stored_ld, else the old list passes); digit 3 and the emit read only the pairs. List passes 7.1 -> 2.7 ms.
+- Bench (`build/idx_bench.sh`, IDX_CMP_ROWS=256, exact vs five passes): 2048x900K 317.6 -> 224.1 ms,
+  4096x300K 214.6 -> 156.2, 4096x60K 52.8 -> 38.0. `build/idx_dec.sh 3 524000` 0.71 -> 0.60 ms per call.
+  Scalar-reference checks at T = 1, 3, 6, 8, 20, 64: 0 wrong picks.
+- Probe A/B (`build/idx_ab.sh`, build/probe_old = b580eb9): 262K C++ prompt prefill 1108.7 -> 1173.7 tok/s,
+  identical tokens. 70K: tokens identical to NEMOCHONK_IDX_STORED=0 (five-pass recompute path).
+- Tried, slower: 64 keys per wave (KI=4) 260 -> 302 ms; queries staged in LDS 13.5 -> 17.8 ms per block (decode
+  0.42 -> 0.385, not kept); digit-0 histogram fused into the score kernel again (no gain, 228.8 vs 230.7).
+- Per 256-row block at 900K now: scores 13.5 ms, list build 6.3, digit-0 histogram 5.2, list pass 2 2.6,
+  compact 2.1, the rest < 0.1.
+- Server api_test 5/5, cache_test 10/10, 0 WARN/ERROR. Pinned to dist/gufo.

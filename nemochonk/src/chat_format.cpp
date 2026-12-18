@@ -16,6 +16,7 @@ constexpr const char* kJoin = "\n\n";  // mistral-common _DEFAULT_JOIN_STR betwe
 struct Chunk {
   bool think = false;
   std::string text;
+  long image = -1;  // an image chunk: its number
 };
 
 struct Aggregated {
@@ -51,6 +52,7 @@ void AppendText(std::vector<Chunk>* chunks, const std::string& text, bool new_me
 
 std::vector<Aggregated> Aggregate(const std::vector<ChatMsg>& msgs) {
   std::vector<Aggregated> out;
+  long next_image = 0;
   std::vector<std::string> latest_call_ids;
   std::size_t i = 0;
   while (i < msgs.size()) {
@@ -58,10 +60,13 @@ std::vector<Aggregated> Aggregate(const std::vector<ChatMsg>& msgs) {
     std::size_t j = i;
     while (j < msgs.size() && msgs[j].role == role) ++j;
     if (role == Role::kSystem) {
+      for (std::size_t k = i; k < j; ++k)
+        if (!msgs[k].image_offsets.empty()) throw std::invalid_argument("images are only supported in user messages");
       for (std::size_t k = i; k < j; ++k) out.push_back({role, {{false, msgs[k].content}}, {}, {}, false});
     } else if (role == Role::kTool) {
       std::vector<Aggregated> tools;
       for (std::size_t k = i; k < j; ++k) {
+        if (!msgs[k].image_offsets.empty()) throw std::invalid_argument("images are only supported in user messages");
         Aggregated a{role, {}, {}, msgs[k].tool_call_id, false};
         if (!msgs[k].content.empty()) a.chunks.push_back({false, msgs[k].content});
         tools.push_back(std::move(a));
@@ -88,7 +93,21 @@ std::vector<Aggregated> Aggregate(const std::vector<ChatMsg>& msgs) {
           new_message = false;  // a think chunk flushes the text run
           text_open = false;
         }
-        AppendText(&a.chunks, m.content, new_message, &text_open);
+        if (!m.image_offsets.empty() && role != Role::kUser)
+          throw std::invalid_argument("images are only supported in user messages");
+        // Text between images; an image flushes the text run (_aggregate_content_chunks_impl).
+        std::size_t at = 0;
+        for (const std::size_t off : m.image_offsets) {
+          if (off < at || off > m.content.size()) throw std::invalid_argument("image offset out of order");
+          if (off > at) {
+            AppendText(&a.chunks, m.content.substr(at, off - at), new_message, &text_open);
+            new_message = false;
+          }
+          a.chunks.push_back({false, {}, next_image++});
+          text_open = false;
+          at = off;
+        }
+        AppendText(&a.chunks, m.content.substr(at), new_message, &text_open);
         for (const auto& c : m.tool_calls) {
           ChatToolCall n = c;
           if (n.arguments_json.empty()) n.arguments_json = "{}";
@@ -100,6 +119,10 @@ std::vector<Aggregated> Aggregate(const std::vector<ChatMsg>& msgs) {
       if (role == Role::kAssistant) {
         for (const auto& c : a.calls) latest_call_ids.push_back(c.id);
       }
+      // _maybe_put_image_first: text then one trailing image renders the image first.
+      if (role == Role::kUser && a.chunks.size() >= 2 && a.chunks.back().image >= 0 &&
+          std::all_of(a.chunks.begin(), a.chunks.end() - 1, [](const Chunk& c) { return c.image < 0 && !c.think; }))
+        std::rotate(a.chunks.begin(), a.chunks.end() - 1, a.chunks.end());
       out.push_back(std::move(a));
     }
     i = j;
@@ -190,7 +213,14 @@ std::vector<TokenId> RenderChat(const Tekken& tok, const ChatPrompt& prompt) {
           out.push_back(ct.end_settings);
         }
         out.push_back(ct.inst);
-        for (const auto& c : m.chunks) Append(&out, tok.Encode(c.text));
+        for (const auto& c : m.chunks) {
+          if (c.image < 0) {
+            Append(&out, tok.Encode(c.text));
+          } else {
+            if (!prompt.image_tokens) throw std::invalid_argument("image input is not available");
+            Append(&out, prompt.image_tokens(static_cast<std::size_t>(c.image)));
+          }
+        }
         out.push_back(ct.end_inst);
         break;
       }

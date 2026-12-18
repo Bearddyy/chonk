@@ -6,7 +6,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <list>
+#include <map>
+#include <mutex>
 #include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/json.hpp>
 #include <gufo/ext/prompt_lookup.hpp>
@@ -21,6 +25,7 @@
 #include "engine.hpp"
 #include "tekken.hpp"
 #include "tool_dialect.hpp"
+#include "vision_prep.hpp"
 
 namespace nemochonk {
 namespace {
@@ -49,14 +54,24 @@ constexpr std::uint32_t kDefaultContext = 524288;
 // whole, back to narrow after a rejected one (each verified row costs about 5 ms).
 constexpr int kNarrowCopyRows = 4;
 
+// One image of a prompt: its token block starts at pos ([IMG] * cols + [IMG_BREAK]) * rows, the last [IMG_END].
+// The encoder's rows replace the [IMG] tokens; they are computed on the first prefill that needs them.
+struct PromptImage {
+  int pos = 0;
+  std::shared_ptr<const PreparedImage> prep;
+};
+
 // The prompt's tokens, for copy drafts: a request whose whole prompt is restored from the cache never prefills.
-// Copies only propose, so another tokenization of the same text costs drafts, never output.
+// Copies only propose, so another tokenization of the same text costs drafts, never output. With images, also
+// the images (positions and pixels) and their cache identity.
 struct PromptTokens final : ext::TextPromptContext {
   std::vector<std::int32_t> tokens;
-  [[nodiscard]] bool TokenizationIndependent() const override { return true; }
+  std::vector<PromptImage> images;
+  [[nodiscard]] bool TokenizationIndependent() const override { return images.empty(); }
   [[nodiscard]] std::shared_ptr<const ext::TextPromptContext> Realigned(std::span<const TextRunnerToken> aligned,
                                                                        std::size_t, std::size_t,
                                                                        std::size_t) const override {
+    if (!images.empty()) return nullptr;
     auto out = std::make_shared<PromptTokens>();
     out->tokens.assign(aligned.begin(), aligned.end());
     return out;
@@ -147,6 +162,9 @@ class Runner final : public ext::HipTextModelRunner {
                                  "state_abi=nemochonk-v2\ntokenizer=tekken-" + tok_->Version() +
                                  "\nchat_template=mistral-v15\ncontext_tokens=" + std::to_string(context_) + "\n";
     identity_.assign(identity.begin(), identity.end());
+    const Config& cfg = engine_->Cfg();
+    if (engine_->HasVision())
+      geometry_ = {cfg.patch, cfg.merge, cfg.max_image, cfg.image_token, cfg.image_break, cfg.image_end};
     // Control-token spellings, longest first, for TokenizeControl.
     for (TokenId id = 0; id < tok_->NumSpecial(); ++id) {
       const auto text = Piece(id);
@@ -184,7 +202,8 @@ class Runner final : public ext::HipTextModelRunner {
     return {.model_id = "NemoChonk-Nano-95B-A7B-Preview",
             .state_abi = "nemochonk-v2",
             .max_context = context_,
-            .capabilities = {.incremental_prefill = true,
+            .capabilities = {.supports_vision = engine_->HasVision(),
+                             .incremental_prefill = true,
                              .final_token_advance_required = true,
                              .incremental_text_is_exact = true,
                              .multi_token_decode = drafts_ > 0,
@@ -252,13 +271,30 @@ class Runner final : public ext::HipTextModelRunner {
   std::optional<ext::TextPreparedPrompt> PreparePrompt(const ext::ChatRequest& request) const override {
     // The rendered prompt ends at [/INST] or [/TOOL_RESULTS]; there is no mutable assistant opening. New
     // conversations repeat everything before [MODEL_SETTINGS]: BOS, system prompts and tool declarations.
-    auto tokens = RenderTokens(request);
+    std::vector<PromptImage> images;
+    auto tokens = RenderTokens(request, &images);
     const auto settings = std::ranges::find(tokens, ctl_.settings);
     const auto shared = settings == tokens.end() ? 0 : static_cast<std::size_t>(settings - tokens.begin());
     std::shared_ptr<PromptTokens> context;
-    if (drafts_ > 0 && lookup_) {
+    if ((drafts_ > 0 && lookup_) || !images.empty()) {
       context = std::make_shared<PromptTokens>();
       context->tokens.assign(tokens.begin(), tokens.end());
+    }
+    if (!images.empty()) {
+      // Identity of the images up to each one (position, size, processed pixels); a prefix that ends at or before
+      // an image holds only the earlier ones, so it shares the cache with prompts that differ after it.
+      gufo::crypto::Sha256Hasher hash;
+      std::vector<std::uint8_t> before;
+      for (const auto& im : images) {
+        context->cache_prefixes.push_back({static_cast<std::size_t>(im.pos), before});
+        const std::int32_t hdr[3] = {im.pos, im.prep->width, im.prep->height};
+        hash.Update({reinterpret_cast<const std::uint8_t*>(hdr), sizeof(hdr)});
+        hash.Update(im.prep->digest);
+        const auto d = hash.Digest();
+        before.assign(d.begin(), d.end());
+      }
+      context->cache_identity = before;
+      context->images = std::move(images);
     }
     return ext::TextPreparedPrompt{std::move(tokens), std::move(context), 0, shared > 1 ? shared : 0};
   }
@@ -284,7 +320,23 @@ class Runner final : public ext::HipTextModelRunner {
     const bool last = offset + count == prompt.size();
     const std::vector<std::int32_t> ids(prompt.begin() + offset, prompt.begin() + offset + count);
     s.history_ok = false;
-    engine_->Prefill(*s.session, std::span<const std::int32_t>(ids), last ? s.logits.data() : nullptr);
+    // Image rows of this pass: one run per image row ([IMG] * cols), encoded on first use.
+    std::vector<ImageRun> runs;
+    std::vector<std::shared_ptr<const std::vector<std::uint16_t>>> keep;
+    if (s.prompt) {
+      for (const auto& im : s.prompt->images) {
+        const std::size_t end = static_cast<std::size_t>(im.pos) + im.prep->TokenCount();
+        if (end <= offset || static_cast<std::size_t>(im.pos) >= offset + count) continue;
+        keep.push_back(ImageRows(*im.prep));
+        const auto dim = static_cast<std::size_t>(engine_->Cfg().dim);
+        for (int r = 0; r < im.prep->rows; ++r)
+          runs.push_back({im.pos + r * (im.prep->cols + 1), im.prep->cols,
+                          keep.back()->data() + static_cast<std::size_t>(r) * im.prep->cols * dim});
+      }
+    }
+    if (runs.empty() && std::ranges::find(ids, engine_->Cfg().image_token) != ids.end())
+      throw std::invalid_argument("nemochonk: image tokens without their image");
+    engine_->Prefill(*s.session, std::span<const std::int32_t>(ids), last ? s.logits.data() : nullptr, runs);
     s.logits_ready = last;
     s.logits_margin = std::numeric_limits<double>::quiet_NaN();
     s.history.assign(prompt.begin(), prompt.begin() + offset + count);
@@ -547,16 +599,49 @@ class Runner final : public ext::HipTextModelRunner {
     return !std::isnan(need) && need >= margin;
   }
 
-  std::vector<TextRunnerToken> RenderTokens(const ext::ChatRequest& request) const {
+  // Encoder rows of a prepared image: from the cache (by processed-pixel digest), else encoded now (scheduler
+  // thread, between passes). The cache keeps the most recent images up to kImageCacheBytes.
+  static constexpr std::size_t kImageCacheBytes = 512ull << 20;
+  std::shared_ptr<const std::vector<std::uint16_t>> ImageRows(const PreparedImage& im) const {
+    std::lock_guard lock(image_mu_);
+    for (auto it = image_cache_.begin(); it != image_cache_.end(); ++it)
+      if (it->first == im.digest) {
+        image_cache_.splice(image_cache_.begin(), image_cache_, it);
+        return it->second;
+      }
+    auto rows = std::make_shared<const std::vector<std::uint16_t>>(
+        engine_->EncodeImage(im.pixels.data(), im.width, im.height));
+    image_cache_.emplace_front(im.digest, rows);
+    image_cache_bytes_ += rows->size() * 2;
+    while (image_cache_bytes_ > kImageCacheBytes && image_cache_.size() > 1) {
+      image_cache_bytes_ -= image_cache_.back().second->size() * 2;
+      image_cache_.pop_back();
+    }
+    return rows;
+  }
+
+  std::vector<TextRunnerToken> RenderTokens(const ext::ChatRequest& request,
+                                            std::vector<PromptImage>* images_out = nullptr) const {
     ChatPrompt p;
+    std::vector<std::shared_ptr<const PreparedImage>> prepared;
+    std::vector<std::size_t> order;  // image numbers in rendering order
     p.effort = MapEffort(request.reasoning);
     const bool keep_thoughts = request.reasoning.preserve_thinking.value_or(true);
     if (request.tool_choice != ext::ChatRequest::ToolChoice::kNone)
       for (const auto& t : request.tools) p.tools.push_back({t.name, t.description, t.parameters_json});
     for (const auto& m : request.messages) {
-      if (!m.images.empty()) throw std::invalid_argument("nemochonk is text only");
       ChatMsg c;
       c.content = m.content;
+      if (!m.images.empty()) {
+        if (!engine_->HasVision()) throw std::invalid_argument("model does not support image input");
+        auto parts = m.images;
+        std::ranges::stable_sort(parts, {}, &ext::ChatMessage::ImagePart::offset);
+        for (const auto& im : parts) {
+          if (!im.bytes) throw std::invalid_argument("image has no data");
+          c.image_offsets.push_back(im.offset);
+          prepared.push_back(std::make_shared<const PreparedImage>(PrepareImage(*im.bytes, geometry_)));
+        }
+      }
       switch (m.role) {
         case ext::ChatRole::kSystem:
         case ext::ChatRole::kDeveloper: c.role = ChatMsg::Role::kSystem; break;
@@ -577,8 +662,30 @@ class Runner final : public ext::HipTextModelRunner {
     if (!p.messages.empty() && p.messages.back().role == ChatMsg::Role::kAssistant &&
         p.messages.back().tool_calls.empty())
       p.messages.back().prefix = true;
+    p.image_tokens = [&](std::size_t i) {
+      order.push_back(i);
+      const auto t = prepared.at(i)->Tokens(geometry_);
+      return std::vector<TokenId>(t.begin(), t.end());
+    };
     const auto ids = RenderChat(*tok_, p);
     if (ids.size() >= context_) throw std::invalid_argument("nemochonk prompt exceeds the context");
+    if (images_out && !order.empty()) {
+      // Each image's block, in rendering order: a block starts at an [IMG] that does not follow [IMG]/[IMG_BREAK].
+      std::size_t k = 0;
+      const TokenId img = geometry_.image_token, brk = geometry_.break_token;
+      for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != img || (i && (ids[i - 1] == img || ids[i - 1] == brk))) continue;
+        if (k >= order.size()) throw std::logic_error("nemochonk: unexpected image block");
+        const auto& prep = prepared[order[k++]];
+        const auto block = prep->Tokens(geometry_);
+        if (i + block.size() > ids.size() ||
+            !std::equal(block.begin(), block.end(), ids.begin() + static_cast<std::ptrdiff_t>(i),
+                        [](std::int32_t a, TokenId b) { return static_cast<TokenId>(a) == b; }))
+          throw std::logic_error("nemochonk: image block mismatch");
+        images_out->push_back({static_cast<int>(i), prep});
+      }
+      if (k != order.size()) throw std::logic_error("nemochonk: image blocks missing");
+    }
     return {ids.begin(), ids.end()};
   }
 
@@ -597,6 +704,11 @@ class Runner final : public ext::HipTextModelRunner {
   }();
   gufo::cache::Identity identity_;
   std::vector<std::pair<std::string, TokenId>> controls_;
+  ImageGeometry geometry_;
+  mutable std::mutex image_mu_;
+  mutable std::list<std::pair<std::array<std::uint8_t, 32>, std::shared_ptr<const std::vector<std::uint16_t>>>>
+      image_cache_;
+  mutable std::size_t image_cache_bytes_ = 0;
 };
 
 }  // namespace

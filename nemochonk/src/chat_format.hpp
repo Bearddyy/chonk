@@ -2,6 +2,8 @@
 #ifndef NEMOCHONK_CHAT_FORMAT_HPP_
 #define NEMOCHONK_CHAT_FORMAT_HPP_
 
+#include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,9 @@ struct ChatMsg {
   std::vector<ChatToolCall> tool_calls;
   std::string tool_call_id;
   bool prefix = false;  // last assistant message continues (no </s>)
+  // User messages: an image chunk at each byte offset of content (ascending). Images are numbered in message
+  // order across the prompt; ChatPrompt::image_tokens renders each.
+  std::vector<std::size_t> image_offsets;
 };
 
 struct ChatToolDef {
@@ -37,6 +42,9 @@ struct ChatPrompt {
   std::vector<ChatMsg> messages;
   std::vector<ChatToolDef> tools;
   Effort effort = Effort::kHigh;
+  // Tokens of image i (required when a message has images). Called in the order the images are rendered, which
+  // can differ from their numbering (mistral-common moves a user turn's single trailing image first).
+  std::function<std::vector<TokenId>(std::size_t)> image_tokens;
 };
 
 // Control tokens of the v15 format.

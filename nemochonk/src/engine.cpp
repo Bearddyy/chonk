@@ -1544,12 +1544,24 @@ std::vector<std::uint16_t> Engine::EncodeImage(const float* pixels, int width, i
   // Debug (NEMOCHONK_VISION_LAYERS=L): return the residual after L layers ([N][vision_dim]) instead.
   static const int debug_layers = std::getenv("NEMOCHONK_VISION_LAYERS") ? std::atoi(std::getenv("NEMOCHONK_VISION_LAYERS")) : -1;
   int done = 0;
+  static const bool prof = std::getenv("NEMOCHONK_VISION_PROF") != nullptr;
+  double t_attn = 0, t_rest = 0;
+  auto tick = [&] {
+    if (!prof) return 0.0;
+    Check(hipStreamSynchronize(st), "vision");
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  };
   for (const VisionLayerW& l : v.layers) {
     if (done++ == debug_layers) break;
+    const double t0 = tick();
     gpu::RmsNormF32(Hs, N, vd, l.attn_norm, 1e-5f, HN, st);
     gemm(l.qkv, HN, vd, QKV, 3 * vd, N);
     gpu::VisionRope(QKV, QKV + vd, 3 * vd, N, H, CS, st);
+    const double t1 = tick();
     gpu::VisionAttention(QKV, QKV + vd, QKV + 2 * vd, 3 * vd, N, H, scale, AT, vd, st);
+    const double t2 = tick();
+    t_attn += t2 - t1;
+    t_rest += t1 - t0;
     gemm(l.wo, AT, vd, R, vd, N);
     gpu::VisionAdd(Hs, R, n * vd, false, st);
     gpu::RmsNormF32(Hs, N, vd, l.ffn_norm, 1e-5f, HN, st);
@@ -1557,7 +1569,9 @@ std::vector<std::uint16_t> Engine::EncodeImage(const float* pixels, int width, i
     gpu::VisionSwiGlu(GU, N, F, ACT, st);
     gemm(l.w2, ACT, F, R, vd, N);
     gpu::VisionAdd(Hs, R, n * vd, false, st);
+    t_rest += tick() - t2;
   }
+  if (prof) std::fprintf(stderr, "vision N=%d: attention %.1f ms, other %.1f ms\n", N, t_attn, t_rest);
   if (debug_layers >= 0) {
     std::vector<float> hf(n * vd);
     Check(hipMemcpyAsync(hf.data(), Hs, hf.size() * 4, hipMemcpyDeviceToHost, st), "vision");

@@ -409,3 +409,27 @@ Tokens are identical to plain greedy in all four runs.
   - Next: draft 3, then verify only the prefix whose cumulative draft probability is >= NEMOCHONK_MTP_CONF.
 - Thermal: the GPU reached 82 C / 118 W during back-to-back runs. A/B runs now interleave the variants and call
   build/cool.sh (wait until < 60 C, max 120 s) before each timed run.
+
+### Confidence-based verify (2026-12-18, commit 5b8e37d)
+- Draft returns each draft's probability under the draft head.
+- Verify runs the longest prefix whose cumulative draft probability is >= NEMOCHONK_MTP_CONF (default 0.45).
+- Default drafts changed from 3 to 2. Greedy probe results (tokens identical to plain greedy in every run):
+
+| drafts : conf | short | 70K |
+|---|---|---|
+| 3:0 | 58.2 tok/s | 46.6 tok/s |
+| 3:0.3 | 60.4 | 50.8 |
+| 3:0.45 | 60.6 | 50.9 |
+| 3:0.6 | 60.8 | 51.3 |
+| 2:0 | 58.3 | 51.7 |
+| 2:0.3 | 58.9 | 52.9 |
+| 2:0.45 | 59.0 | 53.3 |
+
+- Server: api_test 5/5, cache_test 10/10, sampled decode_tps 49-52, acceptance 75-83%.
+- Where the verify time goes:
+  - Each extra verified row costs ~5 ms. 4-token GEMVs run near 1-token bandwidth (qkvz q8 276 vs 266 us; shared w1 T4 183 GB/s).
+  - The row cost is mostly the extra distinct experts (~7 per token x 3.3 MB x 28 layers ~ 2.7 ms), plus per-row attention, GDP state and logits.
+  - MTP decode GPU idle is 8.0% (gaps.sh --mtp 2), the largest share ~1.5 ms per round around the logits copies and the host round trip.
+- Possible next steps:
+  - Device-side greedy verify when no logprobs are requested.
+  - A conditional third draft (sync after draft 2, continue only if the cumulative probability is high).

@@ -166,6 +166,7 @@ struct BlockW {
 // h = norm(residual); logits from the trunk's head.
 struct MtpW {
   Mat linear;
+  Mat head;  // drafts' copy of the LM head in MXFP4 (half the bytes of the trunk's Q8_0); empty: the trunk's
   const bf16 *norm_e, *norm_h, *attn_norm, *sc_norm, *ffn_norm, *out_norm;
   const float* one;  // [1] = 1: single-stream residual steps
   DsaW dsa;
@@ -318,6 +319,66 @@ class Loader {
       return m;
     }
     throw std::logic_error("Matrix: format");
+  }
+
+  // A BF16 matrix in MXFP4: per 32 a power-of-two scale and E2M1 elements, the scale of the two candidates
+  // (no clipping, or one step finer with the largest values clipped to 6) with the smaller squared error.
+  Mat Fp4Matrix(const std::string& name) {
+    const auto& t = ck_.Get(name + ".weight");
+    if (t.dtype != D::kBF16 || t.shape.size() != 2) throw std::runtime_error(name + ": expected a BF16 matrix");
+    Mat m;
+    m.fmt = Fmt::kFp4;
+    m.n = static_cast<int>(t.shape[0]);
+    m.k = static_cast<int>(t.shape[1]);
+    const int groups = m.k / 32;
+    const auto* src = reinterpret_cast<const std::uint16_t*>(t.data);
+    std::vector<std::uint8_t> q(static_cast<std::size_t>(m.n) * m.k / 2), sc(static_cast<std::size_t>(m.n) * groups);
+    static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const auto code = [](float v) {  // nearest E2M1 magnitude code of v >= 0 (ties to the even code)
+      int c = 0;
+      for (int j = 1; j < 8; ++j)
+        if (std::fabs(v - kGrid[j]) < std::fabs(v - kGrid[c]) ||
+            (std::fabs(v - kGrid[j]) == std::fabs(v - kGrid[c]) && (j & 1) == 0))
+          c = j;
+      return c;
+    };
+    ParallelFor(m.n, [&](std::size_t i) {
+      for (int g = 0; g < groups; ++g) {
+        float x[32], amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+          x[j] = Bf16ToF32(src[i * m.k + g * 32 + j]);
+          amax = std::max(amax, std::fabs(x[j]));
+        }
+        int best_e = -127;
+        std::uint8_t best[16] = {};
+        if (amax > 0.0f) {
+          const int e0 = static_cast<int>(std::ceil(std::log2(amax / 6.0f)));
+          double best_err = -1.0;
+          for (int e = e0; e >= e0 - 1; --e) {
+            const float s = std::ldexp(1.0f, e), inv = 1.0f / s;
+            std::uint8_t b[16] = {};
+            double err = 0.0;
+            for (int j = 0; j < 32; ++j) {
+              const int c = code(std::min(std::fabs(x[j]) * inv, 6.0f));
+              const float r = kGrid[c] * s;
+              err += (std::fabs(x[j]) - r) * (std::fabs(x[j]) - r);
+              const int nib = c | (x[j] < 0.0f && c ? 8 : 0);
+              b[j / 2] |= static_cast<std::uint8_t>(nib << (4 * (j & 1)));
+            }
+            if (best_err < 0.0 || err < best_err) {
+              best_err = err;
+              best_e = e;
+              std::memcpy(best, b, 16);
+            }
+          }
+        }
+        sc[i * groups + g] = static_cast<std::uint8_t>(std::clamp(best_e + 127, 0, 254));
+        std::memcpy(&q[(i * m.k + g * 32) / 2], best, 16);
+      }
+    });
+    m.w = Upload(q.data(), q.size());
+    m.s = Upload(sc.data(), sc.size());
+    return m;
   }
 
   // The experts of one MoE layer as MXFP4 stacks [512][n][k/2] and scales [512][n][k/32].
@@ -485,6 +546,8 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
     t.one = L.Floats({1.0f});
     t.dsa = load_dsa(p + "attention.");
     t.moe = load_moe(p);
+    if (const char* h = std::getenv("NEMOCHONK_MTP_HEAD"); !(h && std::string(h) == "trunk"))
+      t.head = L.Fp4Matrix("output");
     identity_ += "mtp=rows\n";
   }
   L.Finish();
@@ -1015,7 +1078,7 @@ void Engine::MtpPass(Session& s, int pos0, int T, bool full, bool prompt) {
   a.out[0] = {t.one, t.out_norm, x->HM, false};
   if (T != 1) throw std::logic_error("MtpPass: full passes are single rows");
   gpu::WideStep(a, T, stream_);
-  ops.gemv(m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
+  ops.gemv(t.head.w ? t.head : m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
 }
 
 void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify, bool prompt,

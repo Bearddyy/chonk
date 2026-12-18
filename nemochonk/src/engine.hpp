@@ -111,7 +111,7 @@ class Engine {
   [[nodiscard]] std::int32_t Greedy(const std::vector<float>& logits) const;
 
   // Speculative decoding with the MTP head (HasMtp). Rows verified per step: the next token and its drafts.
-  static constexpr int kMaxVerify = 4;
+  static constexpr int kMaxVerify = 8;
   [[nodiscard]] bool HasMtp() const { return mtp_; }
   [[nodiscard]] int DsaSlots() const { return cfg_.n_dsa + (mtp_ ? 1 : 0); }
   // Drafts n (1..kMaxVerify - 1) tokens to follow t0, the token at s.pos (not yet run), into drafts. With pick

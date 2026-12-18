@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include <gufo/ext/prompt_lookup.hpp>
+
 #include "engine.hpp"
 #include "tekken.hpp"
 
@@ -25,6 +27,7 @@ int main(int argc, char** argv) {
   }
   std::string dir = argv[1], dump_dir, logits_file, teacher_file;
   int mtp = 0;
+  int lookup = 0;  // with --mtp: copy up to this many tokens from earlier context (prompt lookup) instead of drafting
   std::size_t first_chunk = 0;  // prefill this many tokens first, then the rest in --prefill-chunk pieces  // greedy speculative decode with this many MTP drafts per step
   std::vector<std::int32_t> tokens;
   int gen = 0, ctx = 8192;
@@ -75,6 +78,8 @@ int main(int argc, char** argv) {
       opt.gdp_bf16 = true;
     } else if (a == "--mtp") {
       mtp = std::stoi(next());
+    } else if (a == "--lookup") {
+      lookup = std::stoi(next());
     } else if (a == "--first-chunk") {
       first_chunk = std::stoul(next());
     } else if (a == "--no-mtp") {
@@ -140,11 +145,17 @@ int main(int argc, char** argv) {
     std::size_t rounds = 0, drafted = 0, accepted_total = 0;
     double t_draft = 0, t_verify = 0;
     std::vector<float> vl;
+    gufo::speculative::PromptLookup<std::int32_t> pl;
+    std::vector<std::int32_t> hist = tokens;
+    pl.BeginRequest();
+    std::size_t copy_rounds = 0, copied = 0, copy_kept = 0;
     while (mtp > 0 && static_cast<int>(out.size()) < gen) {
       const std::int32_t t0 = e.Greedy(logits);
       out.push_back(t0);
+      hist.push_back(t0);
       if (t0 == 2) break;
       const int n = std::min({mtp, gen - static_cast<int>(out.size()), s->capacity - s->pos - 1});
+      const int cap = std::min({lookup, gen - static_cast<int>(out.size()), s->capacity - s->pos - 1});
       if (n < 1) {
         e.Forward(*s, {t0}, &logits);
         continue;
@@ -153,13 +164,27 @@ int main(int argc, char** argv) {
       std::int32_t cand[Engine::kMaxVerify] = {t0};
       const auto a0 = std::chrono::steady_clock::now();
       float pr[Engine::kMaxVerify];
-      e.Draft(*s, t0, n, d, {}, pr);
+      int c = 0;
+      std::size_t copy_start = 0;
+      if (lookup > 0 && pl.Step(static_cast<std::size_t>(s->pos))) {
+        pl.Extend(hist);
+        const auto mt = pl.Find(hist, {}, gufo::speculative::PromptLookup<std::int32_t>::kMinMatch);
+        if (mt.length) {
+          const int have = static_cast<int>(std::min<std::size_t>(cap, pl.IndexedTokens() - mt.start));
+          while (c < have && hist[mt.start + c] >= 1000) {
+            d[c] = hist[mt.start + c];
+            ++c;
+          }
+          copy_start = mt.start;
+        }
+      }
+      if (c == 0) e.Draft(*s, t0, n, d, {}, pr);
       const auto a1 = std::chrono::steady_clock::now();
       static const float conf = [] {
         const char* v = std::getenv("NEMOCHONK_MTP_CONF");
         return v ? std::strtof(v, nullptr) : nemochonk::kDefaultMtpConf;
       }();
-      const int m = Engine::DraftsToVerify(pr, n, conf);
+      const int m = c ? c : Engine::DraftsToVerify(pr, n, conf);
       for (int k = 0; k < m; ++k) cand[k + 1] = d[k];
       vl.resize(static_cast<std::size_t>(Engine::kMaxVerify) * e.Cfg().vocab);
       e.Verify(*s, std::span<const std::int32_t>(cand, m + 1), vl.data());
@@ -172,6 +197,7 @@ int main(int argc, char** argv) {
         const auto target = static_cast<std::int32_t>(std::max_element(row, row + e.Cfg().vocab) - row);
         if (target != d[k]) break;
         out.push_back(d[k]);
+        hist.push_back(d[k]);
         ++acc;
         if (d[k] == 2) {
           eos = true;
@@ -179,6 +205,12 @@ int main(int argc, char** argv) {
         }
       }
       e.Commit(*s, acc + 1);
+      if (c) {
+        pl.Observe(copy_start, static_cast<std::size_t>(c), static_cast<std::size_t>(acc));
+        ++copy_rounds;
+        copied += c;
+        copy_kept += acc;
+      }
       logits.assign(vl.begin() + static_cast<std::ptrdiff_t>(acc) * e.Cfg().vocab,
                     vl.begin() + static_cast<std::ptrdiff_t>(acc + 1) * e.Cfg().vocab);
       ++rounds;
@@ -191,6 +223,8 @@ int main(int argc, char** argv) {
                    "verify+commit %.1f ms per round\n",
                    rounds, accepted_total, drafted, 100.0 * accepted_total / drafted,
                    static_cast<double>(out.size()) / rounds, 1e3 * t_draft / rounds, 1e3 * t_verify / rounds);
+    if (copy_rounds)
+      std::fprintf(stderr, "lookup: %zu copy rounds, %zu/%zu copied tokens kept\n", copy_rounds, copy_kept, copied);
     for (int g = 0; mtp == 0 && g < gen; ++g) {
       const std::int32_t next = e.Greedy(logits);
       out.push_back(next);

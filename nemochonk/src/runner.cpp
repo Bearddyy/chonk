@@ -8,6 +8,7 @@
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/json.hpp>
+#include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,24 @@ constexpr TokenId kNextCall = 998;  // <SPECIAL_998>
 // Without an explicit context, sessions hold 512K tokens (about 2.8 GB of DSA rows each); the model allows 1M.
 constexpr std::uint32_t kDefaultContext = 524288;
 
+// Rows a copy verifies (the anchor and its copied proposals): kNarrowCopyRows, kMaxVerify after a copy is kept
+// whole, back to narrow after a rejected one (each verified row costs about 5 ms).
+constexpr int kNarrowCopyRows = 4;
+
+// The prompt's tokens, for copy drafts: a request whose whole prompt is restored from the cache never prefills.
+// Copies only propose, so another tokenization of the same text costs drafts, never output.
+struct PromptTokens final : ext::TextPromptContext {
+  std::vector<std::int32_t> tokens;
+  [[nodiscard]] bool TokenizationIndependent() const override { return true; }
+  [[nodiscard]] std::shared_ptr<const ext::TextPromptContext> Realigned(std::span<const TextRunnerToken> aligned,
+                                                                       std::size_t, std::size_t,
+                                                                       std::size_t) const override {
+    auto out = std::make_shared<PromptTokens>();
+    out->tokens.assign(aligned.begin(), aligned.end());
+    return out;
+  }
+};
+
 class State final : public ext::TextRunnerState {
  public:
   State(Session& session, gufo::cache::Adapter& adapter, gufo::cache::Slot& slot, std::size_t vocab)
@@ -51,6 +70,21 @@ class State final : public ext::TextRunnerState {
   std::vector<float> logits;
   std::vector<float> verify_logits;  // [Engine::kMaxVerify][vocab]
   bool logits_ready{};
+  // Prompt lookup (copy drafts): the tokens run so far (history.size() == session->pos while history_ok) and
+  // their index. Copies only propose; the target verifies every token.
+  std::vector<std::int32_t> history;
+  bool history_ok{};
+  gufo::speculative::PromptLookup<std::int32_t> lookup;
+  std::shared_ptr<const PromptTokens> prompt;
+  // Restores the history from the request's prompt when the session's tokens are its prefix (a cache restore).
+  void SyncHistory() {
+    const auto pos = static_cast<std::size_t>(session->pos);
+    if (history_ok || !prompt || prompt->tokens.size() < pos) return;
+    history.assign(prompt->tokens.begin(), prompt->tokens.begin() + static_cast<std::ptrdiff_t>(pos));
+    history_ok = true;
+  }
+  int copy_rows{kNarrowCopyRows};  // rows a copy may verify (anchor included): widens after a whole copy is kept
+  int copy_skip{}, copy_penalty{};  // steps without copying after a copy that kept less than half
   // Tool-call framing of the current reply (see kEndCall).
   bool in_call{}, ended{};
   void NewReply() {
@@ -60,6 +94,12 @@ class State final : public ext::TextRunnerState {
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     logits_ready = false;
+    history_ok = false;
+  }
+  void ResetCopies() {
+    lookup.BeginRequest();
+    copy_rows = kNarrowCopyRows;
+    copy_skip = copy_penalty = 0;
   }
 
  private:
@@ -126,11 +166,16 @@ class Runner final : public ext::HipTextModelRunner {
   void ReconcileComponentState(ext::TextRunnerState& state, std::size_t) const override {
     Get(state).logits_ready = false;  // read from the restored frontier on demand
     Get(state).NewReply();
+    // The restored tokens are unknown here; the next Prefill (which gets the whole prompt) restores the history.
+    Get(state).history_ok = false;
+    Get(state).ResetCopies();
   }
   void SetPromptContext(ext::TextRunnerState& state,
                         std::shared_ptr<const ext::TextPromptContext> context) const override {
-    if (context) throw std::invalid_argument("nemochonk takes no prompt context");
-    Get(state).NewReply();
+    auto& s = Get(state);
+    s.prompt = std::dynamic_pointer_cast<const PromptTokens>(context);
+    if (context && !s.prompt) throw std::invalid_argument("nemochonk: unexpected prompt context");
+    s.NewReply();
   }
   ext::TextRunnerDescriptor Descriptor() const override {
     return {.model_id = "NemoChonk-Nano-95B-A7B-Preview",
@@ -207,7 +252,12 @@ class Runner final : public ext::HipTextModelRunner {
     auto tokens = RenderTokens(request);
     const auto settings = std::ranges::find(tokens, ctl_.settings);
     const auto shared = settings == tokens.end() ? 0 : static_cast<std::size_t>(settings - tokens.begin());
-    return ext::TextPreparedPrompt{std::move(tokens), {}, 0, shared > 1 ? shared : 0};
+    std::shared_ptr<PromptTokens> context;
+    if (drafts_ > 0 && lookup_) {
+      context = std::make_shared<PromptTokens>();
+      context->tokens.assign(tokens.begin(), tokens.end());
+    }
+    return ext::TextPreparedPrompt{std::move(tokens), std::move(context), 0, shared > 1 ? shared : 0};
   }
   ext::InitialOutputState InitialOutputState(const ext::ChatRequest&) const override {
     // The model opens its reasoning itself with [THINK]; the host's parsers take a leading block as reasoning.
@@ -230,8 +280,12 @@ class Runner final : public ext::HipTextModelRunner {
     if (!count) throw std::invalid_argument("nemochonk prefill budget must be positive");
     const bool last = offset + count == prompt.size();
     const std::vector<std::int32_t> ids(prompt.begin() + offset, prompt.begin() + offset + count);
+    s.history_ok = false;
     engine_->Prefill(*s.session, std::span<const std::int32_t>(ids), last ? s.logits.data() : nullptr);
     s.logits_ready = last;
+    s.history.assign(prompt.begin(), prompt.begin() + offset + count);
+    s.history_ok = true;
+    s.ResetCopies();
     return {count, last};
   }
   ext::TextDecodeSelection SelectNext(ext::TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -264,8 +318,15 @@ class Runner final : public ext::HipTextModelRunner {
     const std::int32_t id = static_cast<std::int32_t>(token == kEndCall    ? ctl_.eos
                                                       : token == kNextCall ? ctl_.tool_calls
                                                                            : token);
+    s.SyncHistory();
+    const bool track = s.history_ok && s.history.size() == static_cast<std::size_t>(s.session->pos);
+    s.history_ok = false;
     engine_->Forward(*s.session, std::span<const std::int32_t>(&id, 1), s.logits.data());
     s.logits_ready = true;
+    if (track) {
+      s.history.push_back(id);
+      s.history_ok = true;
+    }
   }
   // MTP speculative step: the next token, up to drafts_ drafts from the MTP head, one verify pass over them, and
   // standard speculative acceptance (exact for greedy and for sampling). The host accepts the returned tokens;
@@ -299,9 +360,38 @@ class Runner final : public ext::HipTextModelRunner {
     const bool greedy = !work.config().uses_random_sampling() || work.ForcedToken().has_value();
     std::array<std::int32_t, Engine::kMaxVerify> cand{};
     cand[0] = static_cast<std::int32_t>(t0);
+    // Copy drafts: when the last tokens repeat an earlier stretch of the context (PromptLookup's rules: 12
+    // matching tokens, 24 for sampled requests, which copy only from their prompt; 5 where an accepted copy left
+    // off), the tokens that followed it are proposed instead of the MTP head's.
+    s.SyncHistory();
+    const bool track = s.history_ok && s.history.size() == static_cast<std::size_t>(ss.pos);
+    s.history_ok = false;  // until the step's tokens are committed
+    if (track) s.history.push_back(cand[0]);
+    int copies = 0;
+    std::size_t copy_start = 0;
+    if (track && lookup_ && s.lookup.Step(static_cast<std::size_t>(ss.pos))) {
+      using Lookup = gufo::speculative::PromptLookup<std::int32_t>;
+      s.lookup.Extend(s.history, !greedy);
+      if (s.copy_skip > 0) {
+        --s.copy_skip;
+      } else if (const auto m = s.lookup.Find(s.history, {}, greedy ? Lookup::kMinMatch : Lookup::kSampledMinMatch);
+                 m.length) {
+        const std::size_t limit = std::min<std::size_t>(
+            {static_cast<std::size_t>(s.copy_rows - 1), max_tokens - 1, static_cast<std::size_t>(room - 1),
+             s.lookup.IndexedTokens() - m.start});
+        // Control tokens (EOS, [TOOL_CALLS], [THINK] ...) end a copy: their framing is decided by the target.
+        while (static_cast<std::size_t>(copies) < limit && static_cast<std::uint32_t>(s.history[m.start + copies]) >= tok_->NumSpecial()) {
+          cand[copies + 1] = s.history[m.start + copies];
+          ++copies;
+        }
+        copy_start = m.start;
+      }
+    }
     std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
     std::array<float, Engine::kMaxVerify> probs{};
-    if (greedy) {
+    if (copies) {
+      // a copied proposal is a point mass: accepted with the target's probability of it
+    } else if (greedy) {
       engine_->Draft(ss, cand[0], n, cand.data() + 1, {}, probs.data());
     } else {
       auto ds = work.WithoutConstraint();
@@ -318,7 +408,7 @@ class Runner final : public ext::HipTextModelRunner {
       const char* v = std::getenv("NEMOCHONK_MTP_CONF");
       return v ? std::strtof(v, nullptr) : kDefaultMtpConf;
     }();
-    const int m = Engine::DraftsToVerify(probs.data(), n, conf);
+    const int m = copies ? copies : Engine::DraftsToVerify(probs.data(), n, conf);
     const int T = m + 1;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
     engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data());
@@ -335,13 +425,18 @@ class Runner final : public ext::HipTextModelRunner {
         work = std::move(probe);
       } else {
         const auto p = work.Distribution(vr);
-        const double pp = p.probability(d), qp = q[k].probability(d);
+        const double pp = p.probability(d), qp = copies ? 1.0 : q[k].probability(d);
         if (!(qp > 0.0 && work.Uniform() * qp < pp)) {
           std::vector<sampling::TokenId> ids;
           std::vector<float> probs;
-          for (const auto& e : q[k].entries()) {
-            ids.push_back(e.token);
-            probs.push_back(static_cast<float>(e.value));
+          if (copies) {
+            ids.push_back(d);
+            probs.push_back(1.0F);
+          } else {
+            for (const auto& e : q[k].entries()) {
+              ids.push_back(e.token);
+              probs.push_back(static_cast<float>(e.value));
+            }
           }
           work.DeferSample(p.SampleResidual(ids, probs, work.mutable_rng_state()));
           break;
@@ -366,6 +461,22 @@ class Runner final : public ext::HipTextModelRunner {
     engine_->Commit(ss, accepted + 1);
     std::copy_n(s.verify_logits.data() + accepted * vocab, vocab, s.logits.data());
     s.logits_ready = true;
+    if (track) {
+      for (int k = 0; k < accepted; ++k) s.history.push_back(cand[k + 1]);
+      s.history_ok = true;
+    }
+    if (copies) {
+      s.lookup.Observe(copy_start, static_cast<std::size_t>(copies), static_cast<std::size_t>(accepted));
+      if (2 * accepted < copies) {  // back off: 4 steps, doubling to 64
+        s.copy_penalty = std::clamp(s.copy_penalty ? 2 * s.copy_penalty : 4, 4, 64);
+        s.copy_skip = s.copy_penalty;
+      } else {
+        s.copy_penalty = 0;
+      }
+      s.copy_rows = accepted == copies ? Engine::kMaxVerify : kNarrowCopyRows;
+      step.lookup_tokens = static_cast<std::size_t>(copies);
+      step.lookup_accepted_tokens = static_cast<std::size_t>(accepted);
+    }
     sampler.CopyDrawStateFrom(work);
     step.draft_rounds = 1;
     step.draft_tokens = static_cast<std::size_t>(m);
@@ -424,6 +535,10 @@ class Runner final : public ext::HipTextModelRunner {
   ControlTokens ctl_;
   std::uint32_t context_;
   int drafts_;  // MTP drafts per step; 0 decodes one token per step
+  bool lookup_ = [] {  // copy drafts (prompt lookup); NEMOCHONK_LOOKUP=0 turns them off
+    const char* v = std::getenv("NEMOCHONK_LOOKUP");
+    return !(v && *v == '0');
+  }();
   gufo::cache::Identity identity_;
   std::vector<std::pair<std::string, TokenId>> controls_;
 };

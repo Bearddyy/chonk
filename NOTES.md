@@ -329,6 +329,36 @@ Server, greedy, effort low, cache off, 256-token replies to a coding request aft
 | 128K (132,201) | 1,125 | 42.7 | 32.0 |
 (no-MTP prefill: 274 / 1,370 / 1,385 / 1,342 / 1,131: the MTP row pass costs <1%.)
 
+## Decision 2026-12-18: keep 8-bit quality (user). Lossy speed-ups deliberately not taken
+Decode reads ~5.5 GB of weights per token (GDP qkvz Q8 1.9 GB, experts MXFP4 1.07, shared FP8 0.83, head Q8 0.8,
+dense 0.3, DSA 0.23, latent 0.15, GDP wo 0.15, router 0.1): roof ~44 tok/s at 245 GB/s, we run ~33 (75%).
+crucible-strix-halo (jaedync; its README, not reproduced here) reports 81.1/72.4 tok/s MTP-3 and 2,516 tok/s 16K
+prefill for NemoChonk using: GDP inputs Q4, dense/shared/down Q5, GDP outputs + DSA Q6 (about half our bytes).
+Not taken (quality): those formats; Q4/Q5 LM head for verification; FP8 KV kept (checkpoint MTP says bf16 -> ours
+is FP8 for drafts only, verification unaffected). Also not taken: kernel params gttsize / ttm.pages_limit /
+amd_iommu=off (user declined; not needed to fit).
+
+## Lossless decode speed-ups still open (estimates, unmeasured)
+1. Expert grouping in verify (T=4): read each distinct expert once for all rows (crucible: "4x fewer routed expert
+   DRAM reads" with batching). Verify experts ~15.6 of ~44 ms per round.
+2. Launch overhead: ~750 launches/token; GPU idle ~10-24% plain decode, ~7% with MTP (build/gaps.sh). HIP graphs
+   need position-independent kernels (pos from device memory) or per-step graph update.
+3. MTP loop: adaptive draft count from running acceptance; skip host round trip Draft->Verify when greedy
+   (tokens device to device); multi-block argmax (136 us); one batched commit-copy kernel (64 memcpys now);
+   vocab-pruned draft head (crucible drafts on the first 16,384 ids); tree/multi-candidate drafts.
+4. GEMV efficiency: head GEMV 218 GB/s, qkvz pair ~213 GB/s, vs ~245 GB/s cold DRAM roof (crucible measures
+   MALL 719 GB/s): ~10% possible.
+5. Fusions: ActQuant into producers, GdpGateNorm into wo GEMV, router into gate GEMV epilogue.
+
+## 1M context (user aim)
+- Memory per session at 1M: DSA rows 8 trunk + 1 MTP slot x ~660 B/row = ~6 GB; scratch: indexer above/ties masks
+  2 x T x ceil(ctx/32) x 4 B = 1 GB at T=4096, stored scores 64 x 1M x 4 B = 256 MB, candidates 128 MB.
+- Time: indexer cost per row grows with depth (prefill per 4K chunk ~0.4 s indexer at 35K avg depth -> ~11 s at
+  1M). Candidate path (5 -> 3 score passes) written, NOT yet built or tested (uncommitted in ops.hip/engine.cpp,
+  bench: `nemochonk_gemv_bench --idx T pos0` with IDX_CAND=1, IDX_NEG=1 IDX_ZERO=0.5 forces list overflow).
+  Faster score-pass kernel (bigger token tiles, q in LDS) is the next lever after that.
+- Needles tested to 128K only; run 512K and 1M needles (prefill at 1M will be long: estimate first).
+
 ## Next step
 User priority: long-context agent/coding sessions (tests from ~69K, sessions up to 500K).
 1. Decode launch overhead: HIP graphs or fewer launches (~750 launches/token; ~4-5 ms idle per token/round).

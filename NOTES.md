@@ -556,3 +556,24 @@ Not applicable: Huffman BF16 (lossless vs BF16, larger than our Q8), their prefi
   Sampled rewrite checked: identical to the expected rename.
 - Non-copy coding prompt (bench_depth, 2 runs x 2 interleaved): depth 0 52.3 -> 53.9, 16K 52.9 -> 54.5 tok/s.
 - api_test 5/5, cache_test 10/10, no WARN/ERROR.
+- MTP depth re-sweep with kMaxVerify 8 (probe, 70K haystack, 128 tokens, tokens identical in every run):
+  2:0.45 56.5, 3:0.6 53.9, 4:0.6 52.9, 4:0.5 51.5, 5:0.6 51.4, 5:0.7 50.8 tok/s. Keep 2 drafts at 0.45
+  (each extra MTP draft costs ~1.3 ms; rows past 3 rarely accepted). Short-prompt numbers lost (sed missing
+  in the bare container: run scripts inside `nix develop`).
+
+### Exact LM-head screening (2026-12-18, commit 47015af; after crucible's head_screen.h)
+- gpu::HeadRadius (load): per vocab row 1.0005 |Q8 - MXFP4| + 0.0005 |Q8| (double), the MXFP4 copy being the
+  draft path's full head (head_full), so no new weight memory (radius 1 MB, scratch 8 MB).
+- gpu::HeadScreen (verify rows): coarse MXFP4 GEMV -> one exact seed per 1024-id shard (lower bound on the
+  max) -> rescore exactly every row with coarse + 1.0005|x| radius >= peak + margin, -inf elsewhere. The exact
+  rescore replays GemvBody's S=1 reduction (ExactQ8Row), so kept rows equal the full GEMV bit for bit.
+- Runner (HeadMargin): margin 0 greedy; temperature * ln(min_p) - 1e-3 for plain temperature + min-p
+  (gufo linear path: weight 0 below max + T ln(min_p), -inf rows are skipped, so the draw is unchanged).
+  Full head for logprobs, penalties, top-k/top-p, min_keep, active grammar mask or forced token; a step stops
+  early if the sampler stops being served mid-step, and SelectNext re-reads full logits if needed.
+- Check (build/screen_test.sh, NEMOCHONK_SCREEN_CHECK=1): 49 verifies, kept rows differ 0, missed 0, for
+  margin 0 (72 rows rescored per row) and -5.298 (1000 rows); tokens identical to plain greedy.
+- Probe short prompt: verify+commit 37.6 -> 36.1 ms, 65.5 -> 67.8 tok/s.
+- Server bench_depth (2 x interleaved): greedy depth 0 53.9 -> 56.2, 16K 54.6 -> 56.6; sampled depth 0
+  46.0 -> 49.5 tok/s (host sampler skips -inf rows too). Copy-chat greedy reply identical (same sha).
+- api_test 5/5, cache_test 10/10, no WARN/ERROR. NEMOCHONK_SCREEN=0 disables.

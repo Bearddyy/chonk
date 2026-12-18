@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -130,7 +131,13 @@ class Engine {
   }
   // Runs tokens (1..kMaxVerify) at s.pos and writes the logits of every row ([T][vocab], host). The session stays
   // incoherent until Commit keeps the first `accepted` (1..T) of them; nothing else may run in between.
-  void Verify(Session& s, std::span<const std::int32_t> tokens, float* logits);
+  // head_margin (finite): screen the LM head exactly (gpu::HeadScreen) and leave -inf in every row that can be
+  // neither the argmax (margin 0) nor within margin of it (min-p: temperature * ln(min_p)); NaN: every row.
+  void Verify(Session& s, std::span<const std::int32_t> tokens, float* logits,
+              double head_margin = std::numeric_limits<double>::quiet_NaN());
+  [[nodiscard]] bool CanScreenHead() const;
+  // Rows rescored exactly in the last screened verify, summed over its rows (diagnostic).
+  [[nodiscard]] std::uint32_t LastScreenKept() const;
   void Commit(Session& s, int accepted);
   [[nodiscard]] std::size_t WeightBytes() const;
   // Checkpoint identity and the weight formats: what makes two engines compute the same state.
@@ -148,6 +155,7 @@ class Engine {
   Config cfg_;
   bool mtp_ = false;
   int verify_pos_ = -1, verify_rows_ = 0;
+  double head_margin_ = std::numeric_limits<double>::quiet_NaN();  // for Chunk's logit rows (Verify)
   std::string identity_;
   std::unique_ptr<Model> m_;
   hipStream_t stream_ = nullptr;

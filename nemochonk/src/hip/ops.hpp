@@ -260,5 +260,27 @@ void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, c
 // dst[0..vocab) = -inf except dst[map[i]] = src[i] for i < n.
 void ExpandLogits(const float* src, int n, const std::int32_t* map, float* dst, int vocab, hipStream_t stream);
 
+// Exact LM-head screening (after crucible's head_screen): score every vocabulary row with a coarse copy of the
+// head (MXFP4), take exact scores of one candidate per shard as a lower bound on the maximum, and compute the exact
+// score of every row whose upper bound coarse + |x| * radius reaches that bound plus `margin`; the other rows get
+// -inf. An exact score equals the full head GEMV's bit for bit (same per-row reduction). radius[i] bounds
+// |exact_i - coarse_i| / |x| (HeadRadius, at load). margin 0 keeps every possible argmax (greedy); with min-p
+// sampling, temperature * ln(min_p) keeps every row the filter could keep.
+inline constexpr int kHeadSeeds = 256;
+void HeadRadius(const Mat& exact /*Q8*/, const Mat& coarse /*MXFP4*/, float* radius, hipStream_t stream);
+struct HeadScreenArgs {
+  Mat exact, coarse;
+  const float* radius = nullptr;
+  const bf16* x = nullptr;  // [rows][ldx]
+  int ldx = 0, rows = 1;
+  float* scratch = nullptr;  // [rows][n] coarse scores
+  float* peaks = nullptr;    // [rows][kHeadSeeds + 1]: seed scores, then |x|
+  float* out = nullptr;      // [rows][ldo]
+  int ldo = 0;
+  double margin = 0.0;
+  std::uint32_t* kept = nullptr;  // optional [rows]: rows rescored exactly (counted)
+};
+void HeadScreen(const HeadScreenArgs& a, hipStream_t stream);
+
 }  // namespace nemochonk::gpu
 #endif

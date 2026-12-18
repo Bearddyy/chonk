@@ -4,6 +4,8 @@
 //        [--prefill-chunk N] [--logits FILE] [--mtp DRAFTS] [--no-mtp]
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +29,8 @@ int main(int argc, char** argv) {
   }
   std::string dir = argv[1], dump_dir, logits_file, teacher_file;
   int mtp = 0;
-  int lookup = 0;  // with --mtp: copy up to this many tokens from earlier context (prompt lookup) instead of drafting
+  int lookup = 0;
+  double screen = std::numeric_limits<double>::quiet_NaN();  // --screen MARGIN: exact LM-head screening in verify  // with --mtp: copy up to this many tokens from earlier context (prompt lookup) instead of drafting
   std::size_t first_chunk = 0;  // prefill this many tokens first, then the rest in --prefill-chunk pieces  // greedy speculative decode with this many MTP drafts per step
   std::vector<std::int32_t> tokens;
   int gen = 0, ctx = 8192;
@@ -78,6 +81,8 @@ int main(int argc, char** argv) {
       opt.gdp_bf16 = true;
     } else if (a == "--mtp") {
       mtp = std::stoi(next());
+    } else if (a == "--screen") {
+      screen = std::stod(next());
     } else if (a == "--lookup") {
       lookup = std::stoi(next());
     } else if (a == "--first-chunk") {
@@ -148,7 +153,7 @@ int main(int argc, char** argv) {
     gufo::speculative::PromptLookup<std::int32_t> pl;
     std::vector<std::int32_t> hist = tokens;
     pl.BeginRequest();
-    std::size_t copy_rounds = 0, copied = 0, copy_kept = 0;
+    std::size_t copy_rounds = 0, copied = 0, copy_kept = 0, screen_kept = 0, screen_rows = 0;
     while (mtp > 0 && static_cast<int>(out.size()) < gen) {
       const std::int32_t t0 = e.Greedy(logits);
       out.push_back(t0);
@@ -187,7 +192,8 @@ int main(int argc, char** argv) {
       const int m = c ? c : Engine::DraftsToVerify(pr, n, conf);
       for (int k = 0; k < m; ++k) cand[k + 1] = d[k];
       vl.resize(static_cast<std::size_t>(Engine::kMaxVerify) * e.Cfg().vocab);
-      e.Verify(*s, std::span<const std::int32_t>(cand, m + 1), vl.data());
+      e.Verify(*s, std::span<const std::int32_t>(cand, m + 1), vl.data(), screen);
+      if (!std::isnan(screen)) screen_kept += e.LastScreenKept(), screen_rows += m + 1;
       t_draft += std::chrono::duration<double>(a1 - a0).count();
       t_verify += std::chrono::duration<double>(std::chrono::steady_clock::now() - a1).count();
       int acc = 0;
@@ -223,6 +229,9 @@ int main(int argc, char** argv) {
                    "verify+commit %.1f ms per round\n",
                    rounds, accepted_total, drafted, 100.0 * accepted_total / drafted,
                    static_cast<double>(out.size()) / rounds, 1e3 * t_draft / rounds, 1e3 * t_verify / rounds);
+    if (screen_rows)
+      std::fprintf(stderr, "screen: %.1f rows rescored exactly per verified row\n",
+                   static_cast<double>(screen_kept) / screen_rows);
     if (copy_rounds)
       std::fprintf(stderr, "lookup: %zu copy rounds, %zu/%zu copied tokens kept\n", copy_rounds, copy_kept, copied);
     for (int g = 0; mtp == 0 && g < gen; ++g) {

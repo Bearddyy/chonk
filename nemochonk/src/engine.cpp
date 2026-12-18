@@ -183,6 +183,7 @@ struct Model {
   MtpW mtp{};
   const bf16* emb = nullptr;
   Mat head;
+  float* head_radius = nullptr;  // [vocab]: |head row - MXFP4 row| bound (HeadRadius) when screening is possible
   const float* ro_rf = nullptr;
   const bf16* final_norm = nullptr;
   std::size_t fp8_inexact = 0;
@@ -612,6 +613,11 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
     identity_ += "mtp=rows\n";
   }
   L.Finish();
+  if (m_->head.fmt == Fmt::kQ8 && m_->mtp.head_full.w && m_->mtp.head_full.n == m_->head.n &&
+      !(std::getenv("NEMOCHONK_SCREEN") && *std::getenv("NEMOCHONK_SCREEN") == '0')) {
+    m_->head_radius = static_cast<float*>(m_->mem.Get(static_cast<std::size_t>(m_->head.n) * 4));
+    gpu::HeadRadius(m_->head, m_->mtp.head_full, m_->head_radius, stream_);
+  }
   Check(hipDeviceSynchronize(), "load");
   if (opt.verbose)
     std::fprintf(stderr, "\nnemochonk: %.2f GB of weights in %.1f s; MXFP8 conversion inexact elements: %zu\n",
@@ -694,6 +700,9 @@ struct Scratch {
   bf16 *CAT = nullptr, *MS = nullptr, *HP = nullptr, *HM = nullptr;
   std::int32_t* TOKM = nullptr;
   float* PROBM = nullptr;  // draft probabilities [kMaxVerify]
+  float* COARSE = nullptr;  // head screening: coarse scores [kMaxVerify][vocab], seeds [kMaxVerify][kHeadSeeds + 1]
+  float* HPEAKS = nullptr;
+  std::uint32_t* HKEPT = nullptr;  // [kMaxVerify]
   float* GHIST = nullptr;
   bf16* CHIST = nullptr;
   int capacity = 0;
@@ -726,6 +735,9 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->SC = f(capacity);
   s->PART = f(gpu::AttentionScratchFloats(std::max(capacity, c.idx_topk), c.n_heads, c.head_dim));
   s->LOGITS = f(static_cast<std::size_t>(Engine::kMaxVerify) * c.vocab);
+  s->COARSE = f(static_cast<std::size_t>(Engine::kMaxVerify) * c.vocab);
+  s->HPEAKS = f(static_cast<std::size_t>(Engine::kMaxVerify) * (gpu::kHeadSeeds + 1));
+  s->HKEPT = static_cast<std::uint32_t*>(s->mem.Get(Engine::kMaxVerify * 4));
   s->IDS = static_cast<std::int32_t*>(s->mem.Get(slots * 4));
   s->SEL = static_cast<std::int32_t*>(s->mem.Get(c.idx_topk * 4));
   s->TOK = static_cast<std::int32_t*>(s->mem.Get(T * 4));
@@ -860,7 +872,18 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
   Check(hipStreamSynchronize(st), "draft");
 }
 
-void Engine::Verify(Session& s, std::span<const std::int32_t> tokens, float* logits) {
+bool Engine::CanScreenHead() const { return m_->head_radius != nullptr; }
+
+std::uint32_t Engine::LastScreenKept() const {
+  Scratch* x = GetScratch(cfg_, 1);
+  std::uint32_t k[kMaxVerify] = {};
+  Check(hipMemcpy(k, x->HKEPT, sizeof(k), hipMemcpyDeviceToHost), "kept");
+  std::uint32_t sum = 0;
+  for (const auto v : k) sum += v;
+  return sum;
+}
+
+void Engine::Verify(Session& s, std::span<const std::int32_t> tokens, float* logits, double head_margin) {
   if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
   if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
   const int T = static_cast<int>(tokens.size());
@@ -871,7 +894,9 @@ void Engine::Verify(Session& s, std::span<const std::int32_t> tokens, float* log
   s.coherent = false;
   const int pos0 = s.pos;
   MtpFrontierHidden(s);
+  head_margin_ = m_->head_radius ? head_margin : std::numeric_limits<double>::quiet_NaN();
   Chunk(s, tokens.data(), T, T, true, false, {});
+  head_margin_ = std::numeric_limits<double>::quiet_NaN();
   s.pos = pos0;
   verify_pos_ = pos0;
   verify_rows_ = T;
@@ -1309,7 +1334,50 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
       dump(d);
     }
   }
-  if (logit_rows) {  // HF was read by the last block's step
+  if (logit_rows && verify && !std::isnan(head_margin_)) {
+    gpu::HeadScreenArgs h;
+    h.exact = m_->head;
+    h.coarse = m_->mtp.head_full;
+    h.radius = m_->head_radius;
+    h.x = x->HF;
+    h.ldx = Dm;
+    h.rows = T;
+    h.scratch = x->COARSE;
+    h.peaks = x->HPEAKS;
+    h.out = x->LOGITS;
+    h.ldo = c.vocab;
+    h.margin = head_margin_;
+    h.kept = x->HKEPT;
+    Check(hipMemsetAsync(x->HKEPT, 0, kMaxVerify * 4, st), "kept");
+    gpu::HeadScreen(h, st);
+    static const bool check = std::getenv("NEMOCHONK_SCREEN_CHECK") != nullptr;
+    if (check) {  // every kept row equals the full head's, and every row within margin of the max was kept
+      const std::size_t n = static_cast<std::size_t>(T) * c.vocab;
+      std::vector<float> got(n), want(n);
+      Check(hipMemcpyAsync(got.data(), x->LOGITS, n * 4, hipMemcpyDeviceToHost, st), "check");
+      ops.gemv(m_->head, x->HF, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, T);
+      Check(hipMemcpyAsync(want.data(), x->LOGITS, n * 4, hipMemcpyDeviceToHost, st), "check");
+      Check(hipStreamSynchronize(st), "check");
+      std::size_t kept = 0, differ = 0, missed = 0;
+      for (int r = 0; r < T; ++r) {
+        const float* w = want.data() + static_cast<std::size_t>(r) * c.vocab;
+        const float* g = got.data() + static_cast<std::size_t>(r) * c.vocab;
+        const double mx = *std::max_element(w, w + c.vocab);
+        for (int i = 0; i < c.vocab; ++i) {
+          if (g[i] != -INFINITY) {
+            ++kept;
+            if (std::memcmp(&g[i], &w[i], 4)) ++differ;
+          } else if (static_cast<double>(w[i]) >= mx + head_margin_) {
+            ++missed;
+          }
+        }
+      }
+      std::fprintf(stderr, "screen check: T=%d margin=%.3f kept %zu, differ %zu, missed %zu\n", T, head_margin_, kept,
+                   differ, missed);
+      Check(hipMemcpyAsync(x->LOGITS, got.data(), n * 4, hipMemcpyHostToDevice, st), "check");
+      Check(hipStreamSynchronize(st), "check");
+    }
+  } else if (logit_rows) {  // HF was read by the last block's step
     const int first = T - logit_rows;
     ops.gemv(m_->head, x->HF + static_cast<std::size_t>(first) * Dm, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false,
              logit_rows);

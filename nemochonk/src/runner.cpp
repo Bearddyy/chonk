@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <gufo/ext/component_cache_resources.hpp>
@@ -70,6 +71,8 @@ class State final : public ext::TextRunnerState {
   std::vector<float> logits;
   std::vector<float> verify_logits;  // [Engine::kMaxVerify][vocab]
   bool logits_ready{};
+  // logits came from a screened head (Engine::Verify head_margin): rows below max + logits_margin are -inf.
+  double logits_margin = std::numeric_limits<double>::quiet_NaN();
   // Prompt lookup (copy drafts): the tokens run so far (history.size() == session->pos while history_ok) and
   // their index. Copies only propose; the target verifies every token.
   std::vector<std::int32_t> history;
@@ -283,6 +286,7 @@ class Runner final : public ext::HipTextModelRunner {
     s.history_ok = false;
     engine_->Prefill(*s.session, std::span<const std::int32_t>(ids), last ? s.logits.data() : nullptr);
     s.logits_ready = last;
+    s.logits_margin = std::numeric_limits<double>::quiet_NaN();
     s.history.assign(prompt.begin(), prompt.begin() + offset + count);
     s.history_ok = true;
     s.ResetCopies();
@@ -290,9 +294,11 @@ class Runner final : public ext::HipTextModelRunner {
   }
   ext::TextDecodeSelection SelectNext(ext::TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& s = Get(state);
+    if (s.logits_ready && !std::isnan(s.logits_margin) && !Serves(s.logits_margin, sampler)) s.logits_ready = false;
     if (!s.logits_ready) {
       engine_->ReadLogits(*s.session, s.logits.data());
       s.logits_ready = true;
+      s.logits_margin = std::numeric_limits<double>::quiet_NaN();
     }
     if (s.ended) return {.stop = true, .token = ctl_.eos, .piece = {}, .logprobs = {}};
     constexpr float kMasked = -std::numeric_limits<float>::infinity();
@@ -323,6 +329,7 @@ class Runner final : public ext::HipTextModelRunner {
     s.history_ok = false;
     engine_->Forward(*s.session, std::span<const std::int32_t>(&id, 1), s.logits.data());
     s.logits_ready = true;
+    s.logits_margin = std::numeric_limits<double>::quiet_NaN();
     if (track) {
       s.history.push_back(id);
       s.history_ok = true;
@@ -411,10 +418,14 @@ class Runner final : public ext::HipTextModelRunner {
     const int m = copies ? copies : Engine::DraftsToVerify(probs.data(), n, conf);
     const int T = m + 1;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
-    engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data());
+    const double margin = HeadMargin(work);
+    engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data(), margin);
     constexpr float kMasked = -std::numeric_limits<float>::infinity();
     int accepted = 0;
     for (int k = 0; k < m; ++k) {
+      // Screened rows serve the sampler only while it needs no row below the margin (a grammar or forced token
+      // may start mid-step): otherwise stop here, and the next selection reads the frontier's full logits.
+      if (!std::isnan(margin) && !Serves(margin, work)) break;
       float* row = s.verify_logits.data() + k * vocab;
       row[kEndCall] = row[kNextCall] = kMasked;  // not in a call (a call opening ends the step)
       const std::span<const float> vr(row, vocab);
@@ -461,6 +472,7 @@ class Runner final : public ext::HipTextModelRunner {
     engine_->Commit(ss, accepted + 1);
     std::copy_n(s.verify_logits.data() + accepted * vocab, vocab, s.logits.data());
     s.logits_ready = true;
+    s.logits_margin = margin;
     if (track) {
       for (int k = 0; k < accepted; ++k) s.history.push_back(cand[k + 1]);
       s.history_ok = true;
@@ -493,6 +505,26 @@ class Runner final : public ext::HipTextModelRunner {
     if (id == kEndCall) return kEndCallText;
     if (id == kNextCall) return kNextCallText;
     return tok_->TokenBytes(id);
+  }
+
+  // Exact LM-head screening (Engine::Verify head_margin) for this sampler: 0 for greedy (argmax only), and for
+  // plain temperature + min-p sampling (gufo's linear path: weight 0 below max + temperature * ln(min_p)) that
+  // margin less a slack; NaN (every row) for anything that reads rows below the max otherwise (logprobs,
+  // penalties, top-k/top-p, min_keep, an active grammar or forced token).
+  double HeadMargin(const sampling::SamplerState& w) const {
+    constexpr double kAll = std::numeric_limits<double>::quiet_NaN();
+    if (!screen_ || !engine_->CanScreenHead()) return kAll;
+    const auto& c = w.config();
+    if (c.logprobs || c.penalties_enabled() || c.min_keep > 1 || w.NeedsConstraintMask()) return kAll;
+    if (c.temperature == 0.0F) return 0.0;
+    if (c.top_k == 0 && c.top_p == 1.0F && c.min_p > 0.0F)
+      return static_cast<double>(c.temperature) * std::log(static_cast<double>(c.min_p)) - 1e-3;
+    return kAll;
+  }
+  // Whether rows screened with `margin` hold every row this sampler can use.
+  bool Serves(double margin, const sampling::SamplerState& w) const {
+    const double need = HeadMargin(w);
+    return !std::isnan(need) && need >= margin;
   }
 
   std::vector<TextRunnerToken> RenderTokens(const ext::ChatRequest& request) const {
@@ -535,6 +567,10 @@ class Runner final : public ext::HipTextModelRunner {
   ControlTokens ctl_;
   std::uint32_t context_;
   int drafts_;  // MTP drafts per step; 0 decodes one token per step
+  bool screen_ = [] {  // exact LM-head screening in verify; NEMOCHONK_SCREEN=0 turns it off
+    const char* v = std::getenv("NEMOCHONK_SCREEN");
+    return !(v && *v == '0');
+  }();
   bool lookup_ = [] {  // copy drafts (prompt lookup); NEMOCHONK_LOOKUP=0 turns them off
     const char* v = std::getenv("NEMOCHONK_LOOKUP");
     return !(v && *v == '0');

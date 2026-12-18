@@ -2825,4 +2825,150 @@ void ExpandLogits(const float* src, int n, const std::int32_t* map, float* dst, 
   LAUNCH_CHECK("ExpandLogits");
 }
 
+// ---------------------------------------------------------------- exact LM-head screening
+
+// The exact score of one Q8 row: GemvBody's reduction for S = 1 (lane g, g + 32, ... in order, then WaveSum), so
+// it equals the head GEMV's output bit for bit. Every lane gets the result.
+__device__ __forceinline__ float ExactQ8Row(const Mat& m, const bf16* x, int row) {
+  const int lane = threadIdx.x & 31, groups = m.k / 32;
+  const char* wr = static_cast<const char*>(m.w) + static_cast<std::size_t>(row) * m.k;
+  const char* sr = static_cast<const char*>(m.s) + static_cast<std::size_t>(row) * 2 * groups;
+  float acc = 0.0f;
+  for (int g = lane; g < groups; g += 32) {
+    const Raw<Fmt::kQ8> raw = LoadRaw<Fmt::kQ8>(wr, sr, g);
+    float xv[32];
+    LoadBf16x32(x + g * 32, xv);
+    acc += RawDot<Fmt::kQ8>(raw, xv);
+  }
+  return WaveSum(acc);
+}
+
+// One wave per row. |exact - coarse| <= |E| |x| plus the rounding of both dots (fewer than 128 roundings per
+// leaf: under 8e-6 of |W| |x| and |Q| |x|, with |Q| <= |W| + |E|); both factors are inflated (as crucible does).
+__global__ void HeadRadiusKernel(Mat q8, Mat fp4, float* radius) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+  if (row >= q8.n) return;
+  const int k = q8.k, groups = k / 32;
+  const std::int8_t* w8 = static_cast<const std::int8_t*>(q8.w) + static_cast<std::size_t>(row) * k;
+  const std::uint16_t* s8 = static_cast<const std::uint16_t*>(q8.s) + static_cast<std::size_t>(row) * groups;
+  const std::uint8_t* w4 = static_cast<const std::uint8_t*>(fp4.w) + static_cast<std::size_t>(row) * (k / 2);
+  const std::uint8_t* s4 = static_cast<const std::uint8_t*>(fp4.s) + static_cast<std::size_t>(row) * groups;
+  double ee = 0.0, ww = 0.0;
+  for (int g = lane; g < groups; g += 32) {
+    const double a = __half2float(__ushort_as_half(s8[g]));
+    const double b = E8m0(s4[g]);
+    for (int i = 0; i < 32; ++i) {
+      const double u = a * w8[g * 32 + i];
+      const std::uint8_t byte = w4[g * 16 + i / 2];
+      const double v = b * kFp4[i & 1 ? byte >> 4 : byte & 0xFu];
+      ee += (u - v) * (u - v);
+      ww += u * u;
+    }
+  }
+  for (int o = 16; o; o >>= 1) {
+    ee += __shfl_xor(ee, o, 32);
+    ww += __shfl_xor(ww, o, 32);
+  }
+  if (lane == 0) {
+    const double r = 1.0005 * sqrt(ee) + 0.0005 * sqrt(ww);
+    radius[row] = isfinite(r) ? static_cast<float>(r * (1.0 + 1e-6)) : INFINITY;
+  }
+}
+
+// One wave per shard of n / kHeadSeeds ids: the exact score of its best coarse candidate. Wave 0 of block 0 also
+// writes 1.0005 |x| after the seeds.
+__global__ void HeadSeedKernel(HeadScreenArgs a) {
+  const int lane = threadIdx.x & 31, r = blockIdx.y;
+  const int shard = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+  const bf16* x = a.x + static_cast<std::size_t>(r) * a.ldx;
+  const int n = a.exact.n, per = (n + kHeadSeeds - 1) / kHeadSeeds;
+  if (shard == 0) {
+    double xx = 0.0;
+    for (int i = lane; i < a.exact.k; i += 32) {
+      const double v = Bf(x[i]);
+      xx += v * v;
+    }
+    for (int o = 16; o; o >>= 1) xx += __shfl_xor(xx, o, 32);
+    if (lane == 0) a.peaks[static_cast<std::size_t>(r) * (kHeadSeeds + 1) + kHeadSeeds] =
+        static_cast<float>(1.0005 * sqrt(xx));
+  }
+  if (shard >= kHeadSeeds) return;
+  const float* c = a.scratch + static_cast<std::size_t>(r) * n;
+  const int first = shard * per, last = min(n, first + per);
+  float best = -INFINITY;
+  int id = min(first, n - 1);
+  for (int i = first + lane; i < last; i += 32)
+    if (c[i] > best) {
+      best = c[i];
+      id = i;
+    }
+  for (int o = 16; o; o >>= 1) {
+    const float v = __shfl_xor(best, o, 32);
+    const int j = __shfl_xor(id, o, 32);
+    if (v > best || (v == best && j < id)) {
+      best = v;
+      id = j;
+    }
+  }
+  const float score = ExactQ8Row(a.exact, x, id);
+  if (lane == 0) a.peaks[static_cast<std::size_t>(r) * (kHeadSeeds + 1) + shard] = score;
+}
+
+// Keeps a row unless its upper bound is finite and below max + margin: ties, NaN and infinities are rescored.
+__device__ __forceinline__ bool MayWin(float coarse, double peak, double norm, float radius, double margin) {
+  const double delta = (static_cast<double>(coarse) + norm * static_cast<double>(radius)) - peak;
+  return !(delta < margin && delta > -INFINITY);
+}
+
+__global__ __launch_bounds__(256) void HeadRescoreKernel(HeadScreenArgs a) {
+  __shared__ float red[32];
+  const int lane = threadIdx.x & 31, r = blockIdx.y, n = a.exact.n;
+  const float* pk = a.peaks + static_cast<std::size_t>(r) * (kHeadSeeds + 1);
+  float p = -INFINITY;
+  for (int i = threadIdx.x; i < kHeadSeeds; i += blockDim.x) p = fmaxf(p, pk[i]);
+  const double peak = BlockMax(p, red), norm = pk[kHeadSeeds];
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int id = min(i, n - 1);
+  const bool keep = i < n && MayWin(a.scratch[static_cast<std::size_t>(r) * n + id], peak, norm, a.radius[id],
+                                    a.margin);
+  std::uint64_t mask = __ballot(keep);
+  const bf16* x = a.x + static_cast<std::size_t>(r) * a.ldx;
+  float v = -INFINITY;
+  if (a.kept && lane == 0 && mask) atomicAdd(a.kept + r, static_cast<std::uint32_t>(__popcll(mask)));
+  while (mask) {
+    const int j = __ffsll(static_cast<long long>(mask)) - 1;
+    const float score = ExactQ8Row(a.exact, x, (i & ~31) + j);
+    if (lane == j) v = score;
+    mask &= mask - 1;
+  }
+  if (i < n) a.out[static_cast<std::size_t>(r) * a.ldo + i] = v;
+}
+
+void HeadRadius(const Mat& exact, const Mat& coarse, float* radius, hipStream_t stream) {
+  if (exact.fmt != Fmt::kQ8 || coarse.fmt != Fmt::kFp4 || exact.n != coarse.n || exact.k != coarse.k ||
+      exact.k % 32 || exact.experts || coarse.experts || coarse.tile)
+    throw std::invalid_argument("HeadRadius: shapes or formats");
+  HeadRadiusKernel<<<(exact.n + 7) / 8, 256, 0, stream>>>(exact, coarse, radius);
+  LAUNCH_CHECK("HeadRadius");
+}
+
+void HeadScreen(const HeadScreenArgs& a, hipStream_t stream) {
+  if (a.exact.fmt != Fmt::kQ8 || a.coarse.fmt != Fmt::kFp4 || a.exact.n != a.coarse.n || a.rows < 1 ||
+      a.rows > 8 || a.exact.n < kHeadSeeds)
+    throw std::invalid_argument("HeadScreen: shapes or formats");
+  GemvArgs g;
+  g.m = a.coarse;
+  g.x = a.x;
+  g.ldx = a.ldx;
+  g.out = a.scratch;
+  g.ldo = a.exact.n;
+  g.tokens = a.rows;
+  g.epi = Epi::kF32;
+  Gemv(g, stream);
+  HeadSeedKernel<<<dim3(kHeadSeeds / 8, a.rows), 256, 0, stream>>>(a);
+  HeadRescoreKernel<<<dim3((a.exact.n + 255) / 256, a.rows), 256, 0, stream>>>(a);
+  LAUNCH_CHECK("HeadScreen");
+}
+
 }  // namespace nemochonk::gpu

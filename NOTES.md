@@ -354,9 +354,8 @@ amd_iommu=off (user declined; not needed to fit).
 - Memory per session at 1M: DSA rows 8 trunk + 1 MTP slot x ~660 B/row = ~6 GB; scratch: indexer above/ties masks
   2 x T x ceil(ctx/32) x 4 B = 1 GB at T=4096, stored scores 64 x 1M x 4 B = 256 MB, candidates 128 MB.
 - Time: indexer cost per row grows with depth (prefill per 4K chunk ~0.4 s indexer at 35K avg depth -> ~11 s at
-  1M). Candidate path (5 -> 3 score passes) written, NOT yet built or tested (uncommitted in ops.hip/engine.cpp,
-  bench: `nemochonk_gemv_bench --idx T pos0` with IDX_CAND=1, IDX_NEG=1 IDX_ZERO=0.5 forces list overflow).
-  Faster score-pass kernel (bigger token tiles, q in LDS) is the next lever after that.
+  1M). Candidate path (5 -> 3 score passes) was exact but ~20% slower, so it was rejected (see below).
+  The next lever is a faster score-pass kernel (bigger token tiles, q in LDS).
 - Needles tested to 128K only; run 512K and 1M needles (prefill at 1M will be long: estimate first).
 
 ## Next step
@@ -364,8 +363,7 @@ User priority: long-context agent/coding sessions (tests from ~69K, sessions up 
 1. Decode launch overhead: HIP graphs or fewer launches (~750 launches/token; ~4-5 ms idle per token/round).
 2. MTP: adaptive draft count from running acceptance; argmax kernel (136 us, one block); skip the host round
    trip between Draft and Verify in greedy mode.
-3. Prefill: indexer passes for large T (candidate list after 2 radix passes: 5 -> 3 score passes; dominant at
-   500K), tiled expert layout, GEMM tiles toward 35+ TFLOPS.
+3. Prefill: indexer score-pass kernel for large T (dominant at 500K; candidate list tried, slower), tiled expert layout, GEMM tiles toward 35+ TFLOPS.
 4. Stage 6 rest (effort max, quality report), stage 7 baselines (0/4K/16K/32K/128K, 3 runs), stage 10 service.
 
 ### Indexer candidate path (tried 2026-12-18, rejected)

@@ -52,6 +52,13 @@
         "testing"
       ],
       "role": "test"
+    },
+    "nemochonk_gemv_bench": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

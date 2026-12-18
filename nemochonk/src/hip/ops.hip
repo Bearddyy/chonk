@@ -3,7 +3,9 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cfloat>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -47,7 +49,8 @@ __device__ __forceinline__ float RoundE4m3(float x) {
   } else {
     const int e = static_cast<int>(__float_as_uint(ax) >> 23) - 127;
     const float step = __uint_as_float(static_cast<std::uint32_t>(e - 3 + 127) << 23);
-    r = rintf(ax / step) * step;
+    const float inv = __uint_as_float(static_cast<std::uint32_t>(127 + 3 - e) << 23);  // exact: powers of two
+    r = rintf(ax * inv) * step;
   }
   return copysignf(r, x);
 }
@@ -201,9 +204,9 @@ __device__ __forceinline__ void Store(const GemvArgs& a, std::size_t index, floa
   }
 }
 
-// One wave per output row; lanes stride over the row's 32-element groups.
+// Reference GEMV (first version, kept for tests): one wave per output row; lanes stride over the row's groups.
 template <Fmt F, int T>
-__global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
+__global__ __launch_bounds__(256) void GemvRefKernel(GemvArgs a) {
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= a.m.n) return;
@@ -251,18 +254,219 @@ __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
 }
 
 template <Fmt F>
-void GemvFmt(const GemvArgs& a, hipStream_t stream) {
+void GemvRefFmt(const GemvArgs& a, hipStream_t stream) {
   const dim3 block(256);
   if (a.m.experts) {
     const dim3 grid((a.m.n + 7) / 8, a.slots);
-    GemvKernel<F, 1><<<grid, block, 0, stream>>>(a);
+    GemvRefKernel<F, 1><<<grid, block, 0, stream>>>(a);
     return;
   }
   const dim3 grid((a.m.n + 7) / 8);
-  if (a.tokens <= 1) GemvKernel<F, 1><<<grid, block, 0, stream>>>(a);
-  else if (a.tokens <= 2) GemvKernel<F, 2><<<grid, block, 0, stream>>>(a);
-  else if (a.tokens <= 4) GemvKernel<F, 4><<<grid, block, 0, stream>>>(a);
-  else GemvKernel<F, 8><<<grid, block, 0, stream>>>(a);
+  if (a.tokens <= 1) GemvRefKernel<F, 1><<<grid, block, 0, stream>>>(a);
+  else if (a.tokens <= 2) GemvRefKernel<F, 2><<<grid, block, 0, stream>>>(a);
+  else if (a.tokens <= 4) GemvRefKernel<F, 4><<<grid, block, 0, stream>>>(a);
+  else GemvRefKernel<F, 8><<<grid, block, 0, stream>>>(a);
+}
+
+// ---------------------------------------------------------------- decode GEMV
+
+using H2 = __attribute__((ext_vector_type(2))) _Float16;
+__device__ __forceinline__ float Lo(std::uint32_t h) { return static_cast<float>(__builtin_bit_cast(H2, h).x); }
+__device__ __forceinline__ float Hi(std::uint32_t h) { return static_cast<float>(__builtin_bit_cast(H2, h).y); }
+
+// Raw 32-group of one row (weights + scale), loaded before any use so a lane has U*R loads in flight.
+template <Fmt F>
+struct Raw {
+  uint4 q[F == Fmt::kBf16 ? 4 : F == Fmt::kFp4 ? 1 : 2];
+  std::uint32_t s;
+};
+
+template <Fmt F>
+__device__ __forceinline__ Raw<F> LoadRaw(const char* wrow, const char* srow, int g) {
+  Raw<F> r;
+  constexpr int n = sizeof(r.q) / sizeof(uint4);
+  const uint4* q = reinterpret_cast<const uint4*>(wrow) + g * n;
+#pragma unroll
+  for (int i = 0; i < n; ++i) r.q[i] = q[i];
+  if constexpr (F == Fmt::kQ8) r.s = reinterpret_cast<const std::uint16_t*>(srow)[g];
+  else if constexpr (F != Fmt::kBf16) r.s = static_cast<std::uint8_t>(srow[g]);
+  else r.s = 0;
+  return r;
+}
+
+// Dot of a raw group with x (32 floats); returns the scaled partial.
+template <Fmt F>
+__device__ __forceinline__ float RawDot(const Raw<F>& r, const float* xv) {
+  float d = 0.0f;
+  if constexpr (F == Fmt::kBf16) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t w[4] = {r.q[i].x, r.q[i].y, r.q[i].z, r.q[i].w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        d = fmaf(__uint_as_float(w[j] << 16), xv[i * 8 + j * 2], d);
+        d = fmaf(__uint_as_float(w[j] & 0xFFFF0000u), xv[i * 8 + j * 2 + 1], d);
+      }
+    }
+    return d;
+  } else if constexpr (F == Fmt::kQ8) {
+    const std::uint32_t w[8] = {r.q[0].x, r.q[0].y, r.q[0].z, r.q[0].w, r.q[1].x, r.q[1].y, r.q[1].z, r.q[1].w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int b = 0; b < 4; ++b)
+        d = fmaf(static_cast<float>(static_cast<std::int32_t>(w[j] << (24 - 8 * b)) >> 24), xv[j * 4 + b], d);
+    return d * Lo(r.s);
+  } else if constexpr (F == Fmt::kFp8) {
+    // E4M3 -> f16 bits: sign to bit 15, exponent|mantissa to bits 7..13; the f16 value is 2^-8 of the E4M3 value
+    // (subnormals included).
+    const std::uint32_t w[8] = {r.q[0].x, r.q[0].y, r.q[0].z, r.q[0].w, r.q[1].x, r.q[1].y, r.q[1].z, r.q[1].w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const std::uint32_t lo = (w[j] & 0xFFu) | ((w[j] & 0xFF00u) << 8);
+      const std::uint32_t hi = ((w[j] >> 16) & 0xFFu) | ((w[j] >> 8) & 0xFF0000u);
+      const std::uint32_t hl = ((lo & 0x00800080u) << 8) | ((lo & 0x007F007Fu) << 7);
+      const std::uint32_t hh = ((hi & 0x00800080u) << 8) | ((hi & 0x007F007Fu) << 7);
+      d = fmaf(Lo(hl), xv[j * 4 + 0], d);
+      d = fmaf(Hi(hl), xv[j * 4 + 1], d);
+      d = fmaf(Lo(hh), xv[j * 4 + 2], d);
+      d = fmaf(Hi(hh), xv[j * 4 + 3], d);
+    }
+    return d * 256.0f * E8m0(r.s);
+  } else {
+    // E2M1 -> f16 bits: sign to bit 15, exponent|mantissa to bits 9..11; the f16 value is 2^-14 of the E2M1 value.
+    const std::uint32_t w[4] = {r.q[0].x, r.q[0].y, r.q[0].z, r.q[0].w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const std::uint32_t byte = (w[j] >> (8 * b)) & 0xFFu;
+        const std::uint32_t t = (byte & 0xFu) | ((byte & 0xF0u) << 12);
+        const std::uint32_t h = ((t & 0x00080008u) << 12) | ((t & 0x00070007u) << 9);
+        d = fmaf(Lo(h), xv[j * 8 + b * 2], d);
+        d = fmaf(Hi(h), xv[j * 8 + b * 2 + 1], d);
+      }
+    return d * 16384.0f * E8m0(r.s);
+  }
+}
+
+__device__ __forceinline__ std::size_t RowBytes(Fmt f, int k) {
+  return f == Fmt::kBf16 ? static_cast<std::size_t>(k) * 2 : f == Fmt::kFp4 ? k / 2 : k;
+}
+
+// Block = 8 waves, each R consecutive output rows. Lanes stride over 32-element groups, U groups per step with all
+// U*R weight loads issued first. x is read through the cache (shared by the R rows); activation quantisation, if
+// any, has already been applied (Gemv runs ActQuant first).
+template <Fmt F, int T, int R, int U>
+__global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int row0 = (blockIdx.x * 8 + wave) * R;
+  if (row0 >= a.m.n) return;
+  const char* wb = static_cast<const char*>(a.m.w);
+  const char* sb = static_cast<const char*>(a.m.s);
+  const bf16* x = a.x;
+  std::size_t out_row = 0;
+  int tokens = a.tokens;
+  if (a.m.experts) {
+    const int slot = blockIdx.y;
+    const std::size_t e = static_cast<std::size_t>(a.ids[slot]);
+    wb += e * a.m.w_stride;
+    sb += e * a.m.s_stride;
+    x += static_cast<std::size_t>(slot / a.x_div) * a.ldx;
+    out_row = static_cast<std::size_t>(slot);
+    tokens = 1;
+  }
+  const int k = a.m.k, groups = k / 32;
+  const std::size_t rb = RowBytes(F, k), sbytes = F == Fmt::kQ8 ? 2 * groups : groups;
+  const char* wr[R];
+  const char* sr[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const int row = min(row0 + r, a.m.n - 1);
+    wr[r] = wb + static_cast<std::size_t>(row) * rb;
+    sr[r] = sb + static_cast<std::size_t>(row) * sbytes;
+  }
+  float acc[R][T];
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
+  for (int g0 = lane; g0 < groups; g0 += 32 * U) {
+    Raw<F> raw[U][R];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int g = min(g0 + 32 * u, groups - 1);
+#pragma unroll
+      for (int r = 0; r < R; ++r) raw[u][r] = LoadRaw<F>(wr[r], sr[r], g);
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int g = g0 + 32 * u;
+      if (g >= groups) break;
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+        if (t < tokens) {
+          float xv[32];
+          LoadBf16x32(x + static_cast<std::size_t>(t) * a.ldx + g * 32, xv);
+#pragma unroll
+          for (int r = 0; r < R; ++r) acc[r][t] += RawDot<F>(raw[u][r], xv);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[r][t] = WaveSum(acc[r][t]);
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (row0 + r >= a.m.n) break;
+#pragma unroll
+      for (int t = 0; t < T; ++t)
+        if (t < tokens) Store(a, (out_row + t) * a.ldo + row0 + r, acc[r][t]);
+    }
+  }
+}
+
+int g_tune_r = 0, g_tune_u = 0;
+
+template <Fmt F, int T, int R, int U>
+void GemvLaunch(const GemvArgs& a, hipStream_t stream) {
+  const int slots = a.m.experts ? a.slots : 1;
+  const dim3 grid((a.m.n + 8 * R - 1) / (8 * R), slots);
+  GemvKernel<F, T, R, U><<<grid, 256, 0, stream>>>(a);
+}
+
+template <Fmt F, int T, int R>
+void GemvU(const GemvArgs& a, int u, hipStream_t stream) {
+  if (u >= 4) GemvLaunch<F, T, R, 4>(a, stream);
+  else if (u >= 2) GemvLaunch<F, T, R, 2>(a, stream);
+  else GemvLaunch<F, T, R, 1>(a, stream);
+}
+
+template <Fmt F, int T>
+void GemvRows(const GemvArgs& a, hipStream_t stream) {
+  const int groups = a.m.k / 32;
+  // Tuned with nemochonk_gemv_bench (cold weights, gfx1151): short rows (< 32 groups, lanes idle) take two rows
+  // per wave; long rows (>= 128 groups) four groups in flight per lane; several tokens two rows, one group.
+  int r = 1, u = 1;
+  if (T > 1) r = 2;
+  else if (groups < 32) r = 2;
+  else if (groups >= 128) u = 4;
+  if (g_tune_r) r = g_tune_r;
+  if (g_tune_u) u = g_tune_u;
+  if (r >= 4) GemvU<F, T, 4>(a, u, stream);
+  else if (r >= 2) GemvU<F, T, 2>(a, u, stream);
+  else GemvU<F, T, 1>(a, u, stream);
+}
+
+template <Fmt F>
+void GemvFmt(const GemvArgs& a, hipStream_t stream) {
+  if (a.m.experts || a.tokens <= 1) GemvRows<F, 1>(a, stream);
+  else if (a.tokens <= 2) GemvRows<F, 2>(a, stream);
+  else if (a.tokens <= 4) GemvRows<F, 4>(a, stream);
+  else GemvRows<F, 8>(a, stream);
 }
 
 // ---------------------------------------------------------------- prefill GEMM (WMMA)
@@ -971,9 +1175,23 @@ __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std:
 
 }  // namespace
 
-void Gemv(const GemvArgs& a, hipStream_t stream) {
-  if (a.m.k % 32 != 0) throw std::invalid_argument("Gemv: k must be a multiple of 32");
-  if (!a.m.experts && a.tokens > 8) throw std::invalid_argument("Gemv: at most 8 tokens");
+void Gemv(const GemvArgs& in, hipStream_t stream) {
+  if (in.m.k % 32 != 0) throw std::invalid_argument("Gemv: k must be a multiple of 32");
+  if (!in.m.experts && in.tokens > 8) throw std::invalid_argument("Gemv: at most 8 tokens");
+  static const bool use_ref = std::getenv("NEMOCHONK_GEMV_REF") != nullptr;  // A/B against the first version
+  if (use_ref) {
+    GemvReference(in, stream);
+    return;
+  }
+  GemvArgs a = in;
+  if (a.act_quant) {
+    if (!a.xq) throw std::invalid_argument("Gemv: act_quant needs xq scratch");
+    const int rows = a.m.experts ? (a.slots + a.x_div - 1) / a.x_div : a.tokens;
+    ActQuant(a.x, a.ldx, rows, a.m.k, a.xq, a.m.k, stream);
+    a.x = a.xq;
+    a.ldx = a.m.k;
+    a.act_quant = false;
+  }
   switch (a.m.fmt) {
     case Fmt::kBf16: GemvFmt<Fmt::kBf16>(a, stream); break;
     case Fmt::kQ8: GemvFmt<Fmt::kQ8>(a, stream); break;
@@ -981,6 +1199,21 @@ void Gemv(const GemvArgs& a, hipStream_t stream) {
     case Fmt::kFp4: GemvFmt<Fmt::kFp4>(a, stream); break;
   }
   LAUNCH_CHECK("Gemv");
+}
+
+void GemvTune(int rows_per_wave, int groups_per_step) {
+  g_tune_r = rows_per_wave;
+  g_tune_u = groups_per_step;
+}
+
+void GemvReference(const GemvArgs& a, hipStream_t stream) {
+  switch (a.m.fmt) {
+    case Fmt::kBf16: GemvRefFmt<Fmt::kBf16>(a, stream); break;
+    case Fmt::kQ8: GemvRefFmt<Fmt::kQ8>(a, stream); break;
+    case Fmt::kFp8: GemvRefFmt<Fmt::kFp8>(a, stream); break;
+    case Fmt::kFp4: GemvRefFmt<Fmt::kFp4>(a, stream); break;
+  }
+  LAUNCH_CHECK("GemvReference");
 }
 
 void Gemm(const GemmArgs& a, hipStream_t stream) {

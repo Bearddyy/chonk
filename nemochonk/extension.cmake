@@ -83,5 +83,17 @@ gufo_extension_target(
     hip::host
 )
 
+gufo_extension_target(
+  NAME nemochonk_gemv_bench
+  SOURCES
+    tests/gemv_bench.cpp
+  LINK_LIBRARIES
+    gufo_nemochonk_hip
+    gufo_nemochonk
+    gufo_ext_runtime
+    ${_nemochonk_test_libs}
+    hip::host
+)
+
 install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
   DESTINATION share/licenses/gufo/extensions/nemochonk)

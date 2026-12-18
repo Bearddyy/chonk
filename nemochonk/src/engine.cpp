@@ -655,6 +655,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
     g.tokens = T;
     g.epi = epi;
     g.act_quant = aq;
+    g.xq = x->XQ;
     if (T <= kGemvTokens) {
       gpu::Gemv(g, st);
       return;
@@ -757,6 +758,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
         g.slots = T * c.top_k;
         g.x_div = c.top_k;
         g.act_quant = true;
+        g.xq = x->XQ;
         g.epi = gpu::Epi::kRelu2Expert;
         gpu::Gemv(g, st);
         g.m = w.moe.e2;

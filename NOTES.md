@@ -367,3 +367,9 @@ User priority: long-context agent/coding sessions (tests from ~69K, sessions up 
 3. Prefill: indexer passes for large T (candidate list after 2 radix passes: 5 -> 3 score passes; dominant at
    500K), tiled expert layout, GEMM tiles toward 35+ TFLOPS.
 4. Stage 6 rest (effort max, quality report), stage 7 baselines (0/4K/16K/32K/128K, 3 runs), stage 10 service.
+
+### Indexer candidate path (tried 2026-12-18, rejected)
+A single pass that collects the keys tied on the 16-bit prefix into a list, then picks among them with two 8-bit digits; it falls back to the full passes on overflow.
+It picked exactly the same tokens (0 differences in all 3 cases, including the forced-overflow case) but was slower:
+4096@60K 114.7 vs 95.3 ms, 512@300K 99.1 vs 82.5 ms, 256@20K 2.6 vs 2.0 ms.
+Reverted. The patch is kept at build/idx_cand_path.patch (gitignored).

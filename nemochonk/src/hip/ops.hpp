@@ -82,8 +82,9 @@ struct GemmArgs {
   Epi epi = Epi::kBf16;
 };
 void Gemm(const GemmArgs& a, hipStream_t stream);
+void GemmReference(const GemmArgs& a, hipStream_t stream);  // first version (per-wave decode), for tests
 // Slots per expert work item.
-inline constexpr int kExpertTile = 32;
+inline constexpr int kExpertTile = 64;
 // Upper bound on work items for `slots` slots over `experts` experts.
 inline int MaxExpertWork(int slots, int experts) { return slots / kExpertTile + experts + 1; }
 // Sorts slots (ids [slots], values < experts <= 1024) by expert into order and builds the work list.

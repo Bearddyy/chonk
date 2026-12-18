@@ -247,6 +247,135 @@ int main(int argc, char** argv) {
                 "unsorted %ld\n", T, pos0, ms / 10, mism, near, unsorted);
     return 0;
   }
+  if (argc > 1 && !std::strcmp(argv[1], "--gemm")) {
+    // Prefill GEMM: Gemm (tile kernel) vs GemmReference. --gemm [T] [skew] ; skew 0 = uniform routing.
+    const int T = argc > 2 ? std::atoi(argv[2]) : 1024;
+    const double skew = argc > 3 ? std::atof(argv[3]) : 1.0;
+    struct GCase {
+      const char* name;
+      Fmt fmt;
+      int n, k, experts;
+    };
+    const std::vector<GCase> gcases = {
+        {"gdp qkvz q8", Fmt::kQ8, 18432, 3072, 0}, {"gdp wo q8", Fmt::kQ8, 3072, 1536, 0},
+        {"latent down q8", Fmt::kQ8, 768, 3072, 0}, {"latent up q8", Fmt::kQ8, 3072, 768, 0},
+        {"dense w1 fp8", Fmt::kFp8, 12288, 3072, 0}, {"dense w2 fp8", Fmt::kFp8, 3072, 12288, 0},
+        {"shared w1 fp8", Fmt::kFp8, 4096, 3072, 0}, {"shared w2 fp8", Fmt::kFp8, 3072, 4096, 0},
+        {"dsa qkv fp8", Fmt::kFp8, 4608, 3072, 0},   {"gate bf16", Fmt::kBf16, 512, 3072, 0},
+        {"expert e1 fp4", Fmt::kFp4, 4096, 768, 512}, {"expert e2 fp4", Fmt::kFp4, 768, 4096, 512},
+    };
+    std::mt19937 rng(77);
+    constexpr int kTop = 10;
+    std::printf("T=%d skew=%.2f\n%-16s %10s %9s %9s %8s %8s\n", T, skew, "case", "rel", "ref ms", "new ms", "ref TF",
+                "new TF");
+    for (const GCase& c : gcases) {
+      if (!only.empty() && std::string(c.name).find(only) == std::string::npos) continue;
+      const std::size_t mats = c.experts ? c.experts : 1;
+      std::vector<std::uint8_t> hw, hs;
+      Fill(hw, hs, c.fmt, mats * c.n, c.k, rng);
+      void *dw, *ds = nullptr;
+      Check(hipMalloc(&dw, hw.size()), "malloc");
+      Check(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice), "copy");
+      if (!hs.empty()) {
+        Check(hipMalloc(&ds, hs.size()), "malloc");
+        Check(hipMemcpy(ds, hs.data(), hs.size(), hipMemcpyHostToDevice), "copy");
+      }
+      const int slots = c.experts ? T * kTop : T;
+      const int xrows = c.experts && c.k == 768 ? T : slots;  // e1 reads token rows (x_div = top-k)
+      std::vector<std::uint16_t> hx(static_cast<std::size_t>(xrows) * c.k);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (auto& v : hx) v = Bf16(nd(rng));
+      bf16* dx;
+      Check(hipMalloc(&dx, hx.size() * 2), "malloc");
+      Check(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice), "copy");
+      float *o1, *o2;
+      Check(hipMalloc(&o1, 4ul * slots * c.n), "malloc");
+      Check(hipMalloc(&o2, 4ul * slots * c.n), "malloc");
+      gpu::GemmArgs g;
+      g.m.fmt = c.fmt;
+      g.m.n = c.n;
+      g.m.k = c.k;
+      g.m.w = dw;
+      g.m.s = ds;
+      g.m.experts = c.experts;
+      g.m.w_stride = static_cast<std::size_t>(c.n) * RowBytes(c.fmt, c.k);
+      g.m.s_stride = static_cast<std::size_t>(c.n) * ScaleBytes(c.fmt, c.k);
+      g.x = dx;
+      g.ldx = c.k;
+      g.ldo = c.n;
+      g.tokens = T;
+      g.epi = gpu::Epi::kF32;
+      std::int32_t *dids = nullptr, *dorder = nullptr, *dnw = nullptr;
+      gpu::ExpertWork* dwork = nullptr;
+      if (c.experts) {
+        // Each token picks kTop distinct experts; popularity ~ 1 / (rank + 1)^skew.
+        std::vector<double> wgt(c.experts);
+        for (int e = 0; e < c.experts; ++e) wgt[e] = 1.0 / std::pow(e + 1.0, skew);
+        std::vector<int> perm(c.experts);
+        for (int e = 0; e < c.experts; ++e) perm[e] = e;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        std::discrete_distribution<int> pick(wgt.begin(), wgt.end());
+        std::vector<std::int32_t> ids(slots);
+        for (int t = 0; t < T; ++t) {
+          int got = 0;
+          while (got < kTop) {
+            const int e = perm[pick(rng)];
+            bool dup = false;
+            for (int j = 0; j < got; ++j) dup |= ids[t * kTop + j] == e;
+            if (!dup) ids[t * kTop + got++] = e;
+          }
+        }
+        const int mw = gpu::MaxExpertWork(slots, c.experts);
+        Check(hipMalloc(&dids, 4ul * slots), "malloc");
+        Check(hipMalloc(&dorder, 4ul * slots), "malloc");
+        Check(hipMalloc(&dnw, 4), "malloc");
+        Check(hipMalloc(&dwork, sizeof(gpu::ExpertWork) * mw), "malloc");
+        Check(hipMemcpy(dids, ids.data(), 4ul * slots, hipMemcpyHostToDevice), "copy");
+        gpu::ExpertPlan(dids, slots, c.experts, dorder, dwork, dnw, st);
+        g.order = dorder;
+        g.work = dwork;
+        g.work_count = dnw;
+        g.max_work = mw;
+        g.x_div = c.k == 768 ? kTop : 1;
+      }
+      g.out = o1;
+      gpu::GemmReference(g, st);
+      g.out = o2;
+      gpu::Gemm(g, st);
+      Check(hipStreamSynchronize(st), "sync");
+      std::vector<float> r(static_cast<std::size_t>(slots) * c.n), q(r.size());
+      Check(hipMemcpy(r.data(), o1, r.size() * 4, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(q.data(), o2, q.size() * 4, hipMemcpyDeviceToHost), "copy");
+      double md = 0, mr = 0;
+      for (std::size_t i = 0; i < r.size(); ++i) {
+        md = std::max(md, static_cast<double>(std::fabs(r[i] - q[i])));
+        mr = std::max(mr, static_cast<double>(std::fabs(r[i])));
+      }
+      auto time = [&](bool ref) {
+        hipEvent_t ea, eb;
+        Check(hipEventCreate(&ea), "event");
+        Check(hipEventCreate(&eb), "event");
+        g.out = ref ? o1 : o2;
+        ref ? gpu::GemmReference(g, st) : gpu::Gemm(g, st);
+        Check(hipEventRecord(ea, st), "record");
+        const int it = std::max(3, iters / 5);
+        for (int i = 0; i < it; ++i) ref ? gpu::GemmReference(g, st) : gpu::Gemm(g, st);
+        Check(hipEventRecord(eb, st), "record");
+        Check(hipEventSynchronize(eb), "sync");
+        float ms = 0;
+        Check(hipEventElapsedTime(&ms, ea, eb), "elapsed");
+        return ms / it;
+      };
+      const double tr = time(true), tn = time(false);
+      const double flop = 2.0 * slots * c.n * c.k;
+      std::printf("%-16s %10.3g %9.3f %9.3f %8.2f %8.2f\n", c.name, md / mr, tr, tn, flop / tr / 1e9, flop / tn / 1e9);
+      for (void* p : {static_cast<void*>(dw), ds, static_cast<void*>(dx), static_cast<void*>(o1),
+                      static_cast<void*>(o2), static_cast<void*>(dids), static_cast<void*>(dorder),
+                      static_cast<void*>(dnw), static_cast<void*>(dwork)})
+        if (p) Check(hipFree(p), "free");
+    }
+    return 0;
+  }
   if (argc > 1 && !std::strcmp(argv[1], "--wide")) {
     // WideStep (write + 2 reads) against WideWrite + WideRead x2, byte for byte.
     const int T = 3, NS = 3, D = 3072;

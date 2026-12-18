@@ -734,6 +734,288 @@ void GemmFmt(const GemmArgs& a, hipStream_t stream) {
   GemmKernel<F, WT, WN, NW, false><<<grid, NW * 32, 0, stream>>>(a);
 }
 
+// ---- LDS-staged tile GEMM. Per 32-wide K group the block loads an A tile [BR][32] and decodes a weight tile
+// [BC][32] into LDS once; all waves then run WMMA from LDS while the next group's raw loads are in flight.
+// FP8/BF16 weights decode with their scale folded in (exact). FP4 decodes unscaled (v_perm byte tables) and Q8 as
+// int8 values; their per-group column scale is applied to a per-group partial accumulator.
+template <Fmt F>
+inline constexpr int kRawWordsPer32 = F == Fmt::kBf16 ? 16 : F == Fmt::kFp4 ? 4 : 8;  // u32 words per 32 values
+template <Fmt F>
+inline constexpr bool kPartScale = F == Fmt::kQ8 || F == Fmt::kFp4;
+using U32x4 = __attribute__((ext_vector_type(4))) std::uint32_t;
+constexpr int kTileLd = 40;  // bf16 per LDS row (32 + 8 pad: conflict-free 16-lane fragment reads)
+
+// 8 E2M1 codes (one u32, low nibble first) -> 8 unscaled BF16 values (4 u32, element order).
+__device__ __forceinline__ void Fp4x8ToBf(std::uint32_t w, std::uint32_t* o) {
+  const std::uint32_t lo = w & 0x07070707u, hi = (w >> 4) & 0x07070707u;
+  const std::uint32_t hl = __builtin_amdgcn_perm(0x40404040u, 0x3F3F3F00u, lo) | ((w & 0x08080808u) << 4);
+  const std::uint32_t ll = __builtin_amdgcn_perm(0xC0804000u, 0xC0800000u, lo);
+  const std::uint32_t hh = __builtin_amdgcn_perm(0x40404040u, 0x3F3F3F00u, hi) | (w & 0x80808080u);
+  const std::uint32_t lh = __builtin_amdgcn_perm(0xC0804000u, 0xC0800000u, hi);
+  const std::uint32_t p = __builtin_amdgcn_perm(hl, ll, 0x05010400u);  // even elements 0, 2
+  const std::uint32_t q = __builtin_amdgcn_perm(hl, ll, 0x07030602u);  // 4, 6
+  const std::uint32_t r = __builtin_amdgcn_perm(hh, lh, 0x05010400u);  // odd 1, 3
+  const std::uint32_t t = __builtin_amdgcn_perm(hh, lh, 0x07030602u);  // 5, 7
+  o[0] = __builtin_amdgcn_perm(r, p, 0x05040100u);
+  o[1] = __builtin_amdgcn_perm(r, p, 0x07060302u);
+  o[2] = __builtin_amdgcn_perm(t, q, 0x05040100u);
+  o[3] = __builtin_amdgcn_perm(t, q, 0x07060302u);
+}
+// 4 int8 (one u32) -> 4 BF16 integer values (2 u32).
+__device__ __forceinline__ void I8x4ToBf(std::uint32_t w, std::uint32_t* o) {
+  const std::uint32_t u = w ^ 0x80808080u;
+  const float f0 = static_cast<float>(u & 0xFFu) - 128.0f, f1 = static_cast<float>((u >> 8) & 0xFFu) - 128.0f;
+  const float f2 = static_cast<float>((u >> 16) & 0xFFu) - 128.0f, f3 = static_cast<float>(u >> 24) - 128.0f;
+  o[0] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
+  o[1] = __builtin_amdgcn_perm(__float_as_uint(f3), __float_as_uint(f2), 0x07060302u);
+}
+// 4 E4M3 (one u32) -> 4 BF16 values times `scale` (a power of two; exact), 2 u32.
+__device__ __forceinline__ void Fp8x4ToBf(std::uint32_t w, float scale, std::uint32_t* o) {
+  float f[4];
+#pragma unroll
+  for (int b = 0; b < 4; ++b) {
+    const std::uint32_t c = (w >> (8 * b)) & 0xFFu;
+    // E4M3 bits placed in an f16 give the value times 2^-8, subnormals included; scale carries the 2^8.
+    const std::uint16_t h = static_cast<std::uint16_t>(((c & 0x80u) << 8) | ((c & 0x7Fu) << 7));
+    f[b] = __half2float(__ushort_as_half(h)) * scale;
+  }
+  o[0] = __builtin_amdgcn_perm(__float_as_uint(f[1]), __float_as_uint(f[0]), 0x07060302u);
+  o[1] = __builtin_amdgcn_perm(__float_as_uint(f[3]), __float_as_uint(f[2]), 0x07060302u);
+}
+
+template <Fmt F, int VPT>
+struct TileRaw {
+  static constexpr int kWords = kRawWordsPer32<F> * VPT / 32;
+  std::uint32_t w[kWords];
+  std::uint32_t s;  // raw scale bits (E8M0 byte or f16), converted when staged
+};
+// Workgroup barrier that orders LDS only: unlike __syncthreads it does not wait for outstanding global loads,
+// so register prefetches stay in flight across it.
+__device__ __forceinline__ void LdsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+template <Fmt F, int VPT>
+__device__ __forceinline__ void TileLoadB(TileRaw<F, VPT>& r, const char* wrow, const char* scol, int g, bool lead) {
+  constexpr int W = TileRaw<F, VPT>::kWords;
+  const char* p = wrow + static_cast<std::size_t>(g) * kRawWordsPer32<F> * 4;
+  if constexpr (W >= 4) {
+#pragma unroll
+    for (int i = 0; i < W / 4; ++i) {
+      const U32x4 v = reinterpret_cast<const U32x4*>(p)[i];
+      r.w[i * 4] = v.x, r.w[i * 4 + 1] = v.y, r.w[i * 4 + 2] = v.z, r.w[i * 4 + 3] = v.w;
+    }
+  } else if constexpr (W == 2) {
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    r.w[0] = v.x, r.w[1] = v.y;
+  } else {
+    r.w[0] = *reinterpret_cast<const std::uint32_t*>(p);
+  }
+  (void)lead;
+  if constexpr (F == Fmt::kQ8) r.s = reinterpret_cast<const std::uint16_t*>(scol)[g];
+  else if constexpr (F != Fmt::kBf16) r.s = static_cast<std::uint8_t>(scol[g]);
+}
+template <Fmt F, int VPT>
+__device__ __forceinline__ float TileScale(const TileRaw<F, VPT>& r) {
+  if constexpr (F == Fmt::kQ8) return __half2float(__ushort_as_half(static_cast<std::uint16_t>(r.s)));
+  else if constexpr (F == Fmt::kFp8) return E8m0(r.s) * 256.0f;
+  else if constexpr (F == Fmt::kFp4) return E8m0(r.s);
+  else return 1.0f;
+}
+template <Fmt F, int VPT>
+__device__ __forceinline__ void TileStoreB(const TileRaw<F, VPT>& r, std::uint16_t* dst_row, float* sdst, bool lead) {
+  constexpr int W = TileRaw<F, VPT>::kWords;
+  std::uint32_t d[VPT / 2];
+  if constexpr (F == Fmt::kBf16) {
+#pragma unroll
+    for (int i = 0; i < VPT / 2; ++i) d[i] = r.w[i];
+  } else if constexpr (F == Fmt::kFp4) {
+#pragma unroll
+    for (int i = 0; i < W; ++i) Fp4x8ToBf(r.w[i], d + 4 * i);
+  } else if constexpr (F == Fmt::kQ8) {
+#pragma unroll
+    for (int i = 0; i < W; ++i) I8x4ToBf(r.w[i], d + 2 * i);
+  } else {
+#pragma unroll
+    for (int i = 0; i < W; ++i) Fp8x4ToBf(r.w[i], TileScale(r), d + 2 * i);
+  }
+  U32x4* dst = reinterpret_cast<U32x4*>(dst_row);
+#pragma unroll
+  for (int i = 0; i < VPT / 8; ++i) dst[i] = U32x4{d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3]};
+  if constexpr (kPartScale<F>) {
+    if (lead) *sdst = TileScale(r);
+  }
+}
+
+// Block tile BR = RW*WT*16 rows x BC = CW*WN*16 columns; waves in an RW x CW grid. P = groups prefetched ahead.
+template <Fmt F, int RW, int CW, int WT, int WN, int P, bool Expert>
+__global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
+  constexpr int NT = RW * CW * 32, BR = RW * WT * 16, BC = CW * WN * 16;
+  constexpr int ACH = (BR * 4 + NT - 1) / NT;  // 16-byte A chunks per thread per group
+  constexpr int VPT = BC * 32 / NT;            // weight values per thread per group
+  static_assert(VPT == 8 || VPT == 16 || VPT == 32, "tile");
+  constexpr bool Part = kPartScale<F>;
+  __shared__ __attribute__((aligned(16))) std::uint16_t As[2][BR * kTileLd];
+  __shared__ __attribute__((aligned(16))) std::uint16_t Bs[2][BC * kTileLd];
+  __shared__ float Ss[2][Part ? BC : 1];
+
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, sl = lane & 15;
+  const int wr = wave / CW, wc = wave % CW;
+  const char* wb = static_cast<const char*>(a.m.w);
+  const char* sb = static_cast<const char*>(a.m.s);
+  int rows, first;
+  std::int32_t base = 0;
+  if constexpr (Expert) {
+    if (static_cast<int>(blockIdx.x) >= *a.work_count) return;
+    const ExpertWork w = a.work[blockIdx.x];
+    wb += static_cast<std::size_t>(w.expert) * a.m.w_stride;
+    sb += static_cast<std::size_t>(w.expert) * a.m.s_stride;
+    rows = w.count;
+    first = 0;
+    base = w.first;
+  } else {
+    rows = a.tokens - blockIdx.x * BR;
+    first = blockIdx.x * BR;
+  }
+  const int n = a.m.n, k = a.m.k, groups = k / 32;
+  const int c0 = blockIdx.y * BC;
+
+  // A chunks: id = row * 4 + quarter (8 bf16 each). Source element offsets and LDS destinations.
+  std::size_t aoff[ACH];
+  int adst[ACH];
+#pragma unroll
+  for (int i = 0; i < ACH; ++i) {
+    const int id = tid + i * NT;
+    const int r = min(id >> 2, BR - 1), q = id & 3;
+    const int rr = min(r, rows - 1);
+    std::int32_t src = first + rr;
+    if constexpr (Expert) src = a.order[base + rr] / a.x_div;
+    aoff[i] = static_cast<std::size_t>(src) * a.ldx + q * 8;
+    adst[i] = id < BR * 4 ? r * kTileLd + q * 8 : -1;
+  }
+  // Weight slice of this thread: column bcol, values [bk, bk + VPT) of each group.
+  const int bcol = tid * VPT / 32, bk = tid * VPT % 32;
+  const bool lead = bk == 0;
+  const int gcol = min(c0 + bcol, n - 1);
+  const char* wrow = wb + static_cast<std::size_t>(gcol) * (k * kRawWordsPer32<F> / 8) + bk * kRawWordsPer32<F> / 8;
+  const char* scol = sb + static_cast<std::size_t>(gcol) * groups * (F == Fmt::kQ8 ? 2 : 1);
+
+  U32x4 ar[P][ACH];
+  TileRaw<F, VPT> br[P];
+#pragma unroll
+  for (int p = 0; p < P; ++p) {  // the host guarantees groups % P == 0
+#pragma unroll
+    for (int i = 0; i < ACH; ++i) ar[p][i] = *reinterpret_cast<const U32x4*>(a.x + aoff[i] + p * 32);
+    TileLoadB<F, VPT>(br[p], wrow, scol, p, lead);
+  }
+
+  Acc acc[WT][WN];
+#pragma unroll
+  for (int i = 0; i < WT; ++i)
+#pragma unroll
+    for (int j = 0; j < WN; ++j) acc[i][j] = Acc{};
+  const int rbase = wr * WT * 16;
+  int live = 0;  // row fragments of this wave holding real rows
+#pragma unroll
+  for (int i = 0; i < WT; ++i) live += rbase + i * 16 < rows ? 1 : 0;
+
+  for (int g0 = 0; g0 < groups; g0 += P) {
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+      const int g = g0 + p;
+      const int buf = p & 1;  // P is even
+      // Stage group g (its loads were issued P groups ago), then refill the slot with group g + P.
+#pragma unroll
+      for (int i = 0; i < ACH; ++i)
+        if (adst[i] >= 0) *reinterpret_cast<U32x4*>(&As[buf][adst[i]]) = ar[p][i];
+      TileStoreB<F, VPT>(br[p], &Bs[buf][bcol * kTileLd + bk], &Ss[buf][bcol], lead);
+      if (g + P < groups) {
+#pragma unroll
+        for (int i = 0; i < ACH; ++i) ar[p][i] = *reinterpret_cast<const U32x4*>(a.x + aoff[i] + (g + P) * 32);
+        TileLoadB<F, VPT>(br[p], wrow, scol, g + P, lead);
+      }
+      LdsBarrier();
+      if (live > 0) {
+        Acc part[WT][WN];
+        if constexpr (Part) {
+#pragma unroll
+          for (int i = 0; i < WT; ++i)
+#pragma unroll
+            for (int j = 0; j < WN; ++j) part[i][j] = Acc{};
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          Frag wf[WN];
+#pragma unroll
+          for (int j = 0; j < WN; ++j)
+            wf[j] = LoadFrag(reinterpret_cast<const bf16*>(&Bs[buf][(wc * WN * 16 + j * 16 + sl) * kTileLd + h * 16]));
+#pragma unroll
+          for (int i = 0; i < WT; ++i) {
+            if (i >= live) break;
+            const Frag xa =
+                LoadFrag(reinterpret_cast<const bf16*>(&As[buf][(rbase + i * 16 + sl) * kTileLd + h * 16]));
+#pragma unroll
+            for (int j = 0; j < WN; ++j) {
+              if constexpr (Part)
+                part[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa, wf[j], part[i][j]);
+              else
+                acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa, wf[j], acc[i][j]);
+            }
+          }
+        }
+        if constexpr (Part) {
+#pragma unroll
+          for (int j = 0; j < WN; ++j) {
+            const float d = Ss[buf][wc * WN * 16 + j * 16 + sl];
+#pragma unroll
+            for (int i = 0; i < WT; ++i) {
+              if (i >= live) break;
+#pragma unroll
+              for (int l = 0; l < 8; ++l) acc[i][j][l] = fmaf(part[i][j][l], d, acc[i][j][l]);
+            }
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < WT; ++i) {
+    if (i >= live) break;
+#pragma unroll
+    for (int j = 0; j < WN; ++j) {
+      const int c = c0 + wc * WN * 16 + j * 16 + sl;
+      if (c >= n) continue;
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        const int r = rbase + i * 16 + 2 * l + (lane >> 4);
+        if (r >= rows) continue;
+        std::size_t out_row = static_cast<std::size_t>(first + r);
+        if constexpr (Expert) out_row = static_cast<std::size_t>(a.order[base + r]);
+        StoreOut(a.epi, a.out, out_row * a.ldo + c, acc[i][j][l]);
+      }
+    }
+  }
+}
+
+template <Fmt F, int P>
+void TileGemmP(const GemmArgs& a, hipStream_t stream) {
+  if (a.m.experts) {
+    constexpr int RW = 1, CW = 8, WT = kExpertTile / 16, WN = 2;
+    const dim3 grid(a.max_work, (a.m.n + CW * WN * 16 - 1) / (CW * WN * 16));
+    TileGemmKernel<F, RW, CW, WT, WN, P, true><<<grid, RW * CW * 32, 0, stream>>>(a);
+    return;
+  }
+  constexpr int RW = 2, CW = 4, WT = 4, WN = 2;
+  const dim3 grid((a.tokens + RW * WT * 16 - 1) / (RW * WT * 16), (a.m.n + CW * WN * 16 - 1) / (CW * WN * 16));
+  TileGemmKernel<F, RW, CW, WT, WN, P, false><<<grid, RW * CW * 32, 0, stream>>>(a);
+}
+template <Fmt F>
+void TileGemmFmt(const GemmArgs& a, hipStream_t stream) {
+  const int groups = a.m.k / 32;
+  if (groups % 4 == 0) TileGemmP<F, 4>(a, stream);
+  else if (groups % 2 == 0) TileGemmP<F, 2>(a, stream);
+  else GemmFmt<F>(a, stream);  // odd group count: first version
+}
+
 // One block: count slots per expert, lay out work items, scatter slots into expert order.
 __global__ __launch_bounds__(1024) void ExpertPlanKernel(const std::int32_t* ids, int slots, int experts,
                                                          std::int32_t* order, ExpertWork* work,
@@ -1728,15 +2010,32 @@ void GemvReference(const GemvArgs& a, hipStream_t stream) {
   LAUNCH_CHECK("GemvReference");
 }
 
-void Gemm(const GemmArgs& a, hipStream_t stream) {
+static void GemmCheck(const GemmArgs& a) {
   if (a.m.k % 32 != 0) throw std::invalid_argument("Gemm: k must be a multiple of 32");
   if (a.m.experts ? (!a.order || !a.work || !a.work_count || a.max_work <= 0) : a.tokens <= 0)
     throw std::invalid_argument("Gemm: no rows");
+}
+
+void GemmReference(const GemmArgs& a, hipStream_t stream) {
+  GemmCheck(a);
   switch (a.m.fmt) {
     case Fmt::kBf16: GemmFmt<Fmt::kBf16>(a, stream); break;
     case Fmt::kQ8: GemmFmt<Fmt::kQ8>(a, stream); break;
     case Fmt::kFp8: GemmFmt<Fmt::kFp8>(a, stream); break;
     case Fmt::kFp4: GemmFmt<Fmt::kFp4>(a, stream); break;
+  }
+  LAUNCH_CHECK("GemmReference");
+}
+
+void Gemm(const GemmArgs& a, hipStream_t stream) {
+  static const bool use_ref = std::getenv("NEMOCHONK_GEMM_REF") != nullptr;  // A/B against the first version
+  if (use_ref) return GemmReference(a, stream);
+  GemmCheck(a);
+  switch (a.m.fmt) {
+    case Fmt::kBf16: TileGemmFmt<Fmt::kBf16>(a, stream); break;
+    case Fmt::kQ8: TileGemmFmt<Fmt::kQ8>(a, stream); break;
+    case Fmt::kFp8: TileGemmFmt<Fmt::kFp8>(a, stream); break;
+    case Fmt::kFp4: TileGemmFmt<Fmt::kFp4>(a, stream); break;
   }
   LAUNCH_CHECK("Gemm");
 }

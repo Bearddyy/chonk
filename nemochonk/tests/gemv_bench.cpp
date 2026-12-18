@@ -726,6 +726,54 @@ int main(int argc, char** argv) {
     }
     std::printf("%-18s %10.3g %10.3g %9.1f %9.1f %9.1f %9.1f\n", c.name, maxdiff, maxdiff / maxref, t_ref, t_new,
                 bytes / t_ref / 1e3, bytes / t_new / 1e3);
+    if (c.experts && std::getenv("TILED")) {
+      // Tiled expert layout ([e][n/256][groups][256][16 B], scales [e][n/256][groups][256]) vs row-major Gemv.
+      const int BC = 256, groups = c.k / 32;
+      const std::size_t gb = RowBytes(c.fmt, 32), rb = RowBytes(c.fmt, c.k);
+      std::vector<std::uint8_t> tw(hw.size()), ts(hs.size());
+      for (int e = 0; e < c.experts; ++e)
+        for (int col = 0; col < c.n; ++col)
+          for (int g2 = 0; g2 < groups; ++g2) {
+            const std::size_t src = (static_cast<std::size_t>(e) * c.n + col) * rb + g2 * gb;
+            const std::size_t dst = static_cast<std::size_t>(e) * c.n * rb +
+                                    ((static_cast<std::size_t>(col / BC) * groups + g2) * BC + col % BC) * gb;
+            std::memcpy(&tw[dst], &hw[src], gb);
+            ts[static_cast<std::size_t>(e) * c.n * groups + (static_cast<std::size_t>(col / BC) * groups + g2) * BC +
+               col % BC] = hs[(static_cast<std::size_t>(e) * c.n + col) * groups + g2];
+          }
+      void *dtw, *dts;
+      Check(hipMalloc(&dtw, tw.size()), "malloc");
+      Check(hipMalloc(&dts, ts.size()), "malloc");
+      Check(hipMemcpy(dtw, tw.data(), tw.size(), hipMemcpyHostToDevice), "copy");
+      Check(hipMemcpy(dts, ts.data(), ts.size(), hipMemcpyHostToDevice), "copy");
+      auto targs = [&](int it, float* out) {
+        auto g = args(0, it, out);
+        g.m.w = dtw, g.m.s = dts, g.m.tile = 256;
+        return g;
+      };
+      gpu::Gemv(targs(0, o_ref), st);
+      Check(hipStreamSynchronize(st), "sync");
+      std::vector<float> tq(r.size());
+      Check(hipMemcpy(tq.data(), o_ref, tq.size() * 4, hipMemcpyDeviceToHost), "copy out");
+      double md = 0;
+      for (std::size_t i = 0; i < tq.size(); ++i) md = std::max(md, static_cast<double>(std::fabs(tq[i] - q[i])));
+      auto ttime = [&]() {
+        hipEvent_t ea, eb;
+        Check(hipEventCreate(&ea), "event");
+        Check(hipEventCreate(&eb), "event");
+        Check(hipEventRecord(ea, st), "record");
+        for (int it = 0; it < iters; ++it) gpu::Gemv(targs(it, o_ref), st);
+        Check(hipEventRecord(eb, st), "record");
+        Check(hipEventSynchronize(eb), "sync");
+        float ms = 0;
+        Check(hipEventElapsedTime(&ms, ea, eb), "elapsed");
+        return 1000.0 * ms / iters;
+      };
+      const double tt = std::min(ttime(), ttime());
+      std::printf("%-18s tiled: maxdiff vs row-major %.3g (rel %.3g), %9.1f us %9.1f GB/s\n", c.name, md, md / maxref,
+                  tt, bytes / tt / 1e3);
+      hipFree(dtw), hipFree(dts);
+    }
     for (std::size_t i = 0; i < copies; ++i) {
       Check(hipFree(dw[i]), "free");
       if (ds[i]) Check(hipFree(ds[i]), "free");

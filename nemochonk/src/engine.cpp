@@ -410,6 +410,39 @@ class Loader {
     char* s = static_cast<char*>(m_.mem.Get(s0.bytes * count));
     m.w = w;
     m.s = s;
+    // Tiled layout (TileGemmKernel's Tiled, GemvTiledExpertKernel): per expert [n/256][groups][256][16 B] and
+    // scales [n/256][groups][256]. Prefill expert GEMMs ~20% faster, decode the same. NEMOCHONK_EXPERT_TILED=0: rows.
+    static const bool tiled = [] {
+      const char* v = std::getenv("NEMOCHONK_EXPERT_TILED");
+      return !(v && std::string(v) == "0");
+    }();
+    if (tiled && m.n % 256 == 0) {
+      m.tile = 256;
+      const int groups = m.k / 32;
+      std::vector<std::uint8_t> hw(t0.bytes * count), hs(s0.bytes * count);
+      std::vector<const std::uint8_t*> tw(count), ts(count);
+      for (int e = 0; e < count; ++e) {
+        const auto& t = ck_.Get(prefix + "." + std::to_string(e) + "." + which + ".weight");
+        const auto& sc = ck_.Get(prefix + "." + std::to_string(e) + "." + which + ".weight_scale");
+        if (t.bytes != t0.bytes || sc.bytes != s0.bytes || t.dtype != D::kU8 || sc.dtype != D::kU8)
+          throw std::runtime_error(prefix + ": expert shapes differ");
+        tw[e] = static_cast<const std::uint8_t*>(t.data);
+        ts[e] = static_cast<const std::uint8_t*>(sc.data);
+      }
+      ParallelFor(static_cast<std::size_t>(count), [&](std::size_t e) {
+        std::uint8_t* dw = hw.data() + e * t0.bytes;
+        std::uint8_t* ds = hs.data() + e * s0.bytes;
+        for (int col = 0; col < m.n; ++col)
+          for (int g = 0; g < groups; ++g) {
+            const std::size_t dst = (static_cast<std::size_t>(col / 256) * groups + g) * 256 + col % 256;
+            std::memcpy(dw + dst * 16, tw[e] + (static_cast<std::size_t>(col) * groups + g) * 16, 16);
+            ds[dst] = ts[e][static_cast<std::size_t>(col) * groups + g];
+          }
+      });
+      Check(hipMemcpy(w, hw.data(), hw.size(), hipMemcpyHostToDevice), "experts");
+      Check(hipMemcpy(s, hs.data(), hs.size(), hipMemcpyHostToDevice), "experts");
+      return m;
+    }
     for (int e = 0; e < count; ++e) {
       const auto& t = ck_.Get(prefix + "." + std::to_string(e) + "." + which + ".weight");
       const auto& sc = ck_.Get(prefix + "." + std::to_string(e) + "." + which + ".weight_scale");

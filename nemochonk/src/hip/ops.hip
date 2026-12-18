@@ -467,6 +467,54 @@ __device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
   }
 }
 
+// MXFP4 experts in the tiled layout (m.tile = 256: per expert [n/256][groups][256][16 B], scales
+// [n/256][groups][256]). Lane = output row (a wave reads 32 consecutive rows' group g as one 512-byte run); the
+// block's S waves per 32-row chunk take groups sub, sub + S, ... and sum in order through LDS. x (one slot's row)
+// is staged in LDS. Summation order depends only on S (fixed per shape), not on the slot count.
+template <int S, int U>
+__global__ __launch_bounds__(256) void GemvTiledExpertKernel(GemvArgs a) {
+  constexpr int kChunks = 8 / S;  // 32-row chunks per block
+  __shared__ float xs[4096];
+  __shared__ float part[8][32];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, sub = wave % S, chunk = wave / S;
+  const int slot = blockIdx.y, k = a.m.k, groups = k / 32;
+  const bf16* x = a.x + static_cast<std::size_t>(slot / a.x_div) * a.ldx;
+  for (int i = threadIdx.x; i < k; i += 256) xs[i] = __uint_as_float(static_cast<std::uint32_t>(x[i]) << 16);
+  __syncthreads();
+  const int row = (blockIdx.x * kChunks + chunk) * 32 + lane;
+  const bool live = row < a.m.n;
+  const int r = live ? row : a.m.n - 1;
+  const std::size_t e = static_cast<std::size_t>(a.ids[slot]);
+  const std::size_t tile = static_cast<std::size_t>(r / 256), col = static_cast<std::size_t>(r % 256);
+  const uint4* wq = reinterpret_cast<const uint4*>(static_cast<const char*>(a.m.w) + e * a.m.w_stride) +
+                    tile * groups * 256 + col;
+  const std::uint8_t* sq = static_cast<const std::uint8_t*>(a.m.s) + e * a.m.s_stride + tile * groups * 256 + col;
+  float acc = 0.0f;
+  for (int g0 = sub; g0 < groups; g0 += S * U) {
+    Raw<Fmt::kFp4> raw[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int g = min(g0 + S * u, groups - 1);
+      raw[u].q[0] = wq[static_cast<std::size_t>(g) * 256];
+      raw[u].s = sq[static_cast<std::size_t>(g) * 256];
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int g = g0 + S * u;
+      if (g >= groups) break;
+      acc += RawDot<Fmt::kFp4>(raw[u], xs + g * 32);
+    }
+  }
+  if constexpr (S > 1) {
+    part[wave][lane] = acc;
+    __syncthreads();
+    if (sub != 0) return;
+#pragma unroll
+    for (int j = 1; j < S; ++j) acc += part[wave + j][lane];
+  }
+  if (live) Store(a, static_cast<std::size_t>(slot) * a.ldo + row, acc);
+}
+
 template <Fmt F, int T, int R, int U, int S>
 __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
   GemvBody<F, T, R, U, S>(a, blockIdx.x);
@@ -2419,7 +2467,7 @@ void Gemv(const GemvArgs& in, hipStream_t stream) {
   if (in.row_ids && (in.m.experts || in.tokens != 1 || in.act_quant))
     throw std::invalid_argument("Gemv: row_ids need one dense token");
   static const bool use_ref = std::getenv("NEMOCHONK_GEMV_REF") != nullptr;  // A/B against the first version
-  if (use_ref && !in.row_ids) {
+  if (use_ref && !in.row_ids && !in.m.tile) {
     GemvReference(in, stream);
     return;
   }
@@ -2431,6 +2479,28 @@ void Gemv(const GemvArgs& in, hipStream_t stream) {
     a.x = a.xq;
     a.ldx = a.m.k;
     a.act_quant = false;
+  }
+  if (a.m.experts && a.m.tile) {
+    if (a.m.tile != 256 || a.m.fmt != Fmt::kFp4 || a.m.k > 4096 || a.m.n % 256)
+      throw std::invalid_argument("Gemv: tiled experts need MXFP4, tile 256, k <= 4096");
+    // S: waves per 32-row chunk (long rows split their groups); tuned with nemochonk_gemv_bench.
+    static const int s_env = [] {
+      const char* e = std::getenv("NEMOCHONK_TILED_S");
+      return e ? std::atoi(e) : 0;
+    }();
+    const int groups = a.m.k / 32;
+    (void)groups;
+    const int S = s_env ? s_env : 2;  // bench: S=2 best for e1 (4096x768) and e2 (768x4096)
+    auto launch = [&](auto kern, int chunks) {
+      const dim3 grid((a.m.n + 32 * chunks - 1) / (32 * chunks), a.slots);
+      kern<<<grid, 256, 0, stream>>>(a);
+    };
+    if (S >= 8) launch(GemvTiledExpertKernel<8, 2>, 1);
+    else if (S >= 4) launch(GemvTiledExpertKernel<4, 4>, 2);
+    else if (S >= 2) launch(GemvTiledExpertKernel<2, 4>, 4);
+    else launch(GemvTiledExpertKernel<1, 4>, 8);
+    LAUNCH_CHECK("Gemv tiled experts");
+    return;
   }
   switch (a.m.fmt) {
     case Fmt::kBf16: GemvFmt<Fmt::kBf16>(a, stream); break;

@@ -487,7 +487,14 @@ std::unique_ptr<Session> Engine::NewSession(int capacity) {
 
 namespace {
 // Tokens per engine pass. Up to kGemvTokens they run on the GEMV kernels (decode), beyond on WMMA GEMMs (prefill).
-constexpr int kPass = 1024;
+// Tokens per engine pass (NEMOCHONK_PASS overrides, for measurements).
+int PassTokens() {
+  static const int n = [] {
+    const char* e = std::getenv("NEMOCHONK_PASS");
+    return e ? std::max(16, std::atoi(e)) : 4096;
+  }();
+  return n;
+}
 constexpr int kGemvTokens = 8;
 
 struct Scratch {
@@ -513,7 +520,7 @@ Scratch* GetScratch(const Config& c, int capacity) {
   if (s && s->capacity >= capacity) return s.get();
   s = std::make_unique<Scratch>();
   s->capacity = capacity;
-  const std::size_t T = kPass, D = c.dim;
+  const std::size_t T = PassTokens(), D = c.dim;
   auto b = [&](std::size_t n) { return static_cast<bf16*>(s->mem.Get(n * 2)); };
   auto f = [&](std::size_t n) { return static_cast<float*>(s->mem.Get(n * 4)); };
   const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
@@ -581,8 +588,9 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* lo
   if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(tokens.size()));
   // A failure part way leaves state that matches no position.
   s.coherent = false;
-  for (std::size_t i = 0; i < tokens.size(); i += kPass) {
-    const int T = static_cast<int>(std::min<std::size_t>(kPass, tokens.size() - i));
+  const std::size_t pass = PassTokens();
+  for (std::size_t i = 0; i < tokens.size(); i += pass) {
+    const int T = static_cast<int>(std::min<std::size_t>(pass, tokens.size() - i));
     const bool last = i + T == tokens.size();
     Chunk(s, tokens.data() + i, T, last && logits, dump);
     if (last) {

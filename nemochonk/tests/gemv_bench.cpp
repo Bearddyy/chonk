@@ -376,6 +376,88 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (argc > 1 && !std::strcmp(argv[1], "--attn")) {
+    // AttentionRows: WMMA row kernel vs split-chunk kernels on random FP8 K/V. --attn T pos0
+    const int T = argc > 2 ? std::atoi(argv[2]) : 256, pos0 = argc > 3 ? std::atoi(argv[3]) : 6000;
+    const int H = 16, D = 256, topk = 2048, ctx = pos0 + T, ldq = H * D + 2 * D;
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_int_distribution<int> byte(0, 255), ex(-3, 2);
+    std::vector<std::uint16_t> hq(static_cast<std::size_t>(T) * ldq);
+    for (auto& v : hq) v = Bf16(nd(rng) * 0.5f);
+    std::vector<std::uint8_t> kc(static_cast<std::size_t>(ctx) * D), vc(kc.size());
+    for (auto& b : kc) { int v = byte(rng); if ((v & 0x7F) == 0x7F) v &= 0xFE; b = static_cast<std::uint8_t>(v); }
+    for (auto& b : vc) { int v = byte(rng); if ((v & 0x7F) == 0x7F) v &= 0xFE; b = static_cast<std::uint8_t>(v); }
+    std::vector<float> ks(static_cast<std::size_t>(ctx) * (D / 128)), vs(ks.size());
+    for (auto& v : ks) v = std::ldexp(1.0f, ex(rng) - 6);
+    for (auto& v : vs) v = std::ldexp(1.0f, ex(rng) - 4);
+    std::vector<std::int32_t> sel(static_cast<std::size_t>(T) * topk);
+    for (int t = 0; t < T; ++t) {
+      const int c = pos0 + t + 1;
+      if (c <= topk) continue;
+      std::vector<int> all(c);
+      for (int i = 0; i < c; ++i) all[i] = i;
+      std::shuffle(all.begin(), all.end(), rng);
+      std::sort(all.begin(), all.begin() + topk);
+      std::copy(all.begin(), all.begin() + topk, sel.begin() + static_cast<std::size_t>(t) * topk);
+    }
+    auto up = [&](const void* h, std::size_t n) {
+      void* d;
+      Check(hipMalloc(&d, n), "malloc");
+      Check(hipMemcpy(d, h, n, hipMemcpyHostToDevice), "copy");
+      return d;
+    };
+    gpu::AttnRowsArgs a;
+    a.q = static_cast<const bf16*>(up(hq.data(), hq.size() * 2));
+    a.ldq = ldq;
+    a.H = H, a.D = D, a.T = T, a.pos0 = pos0, a.topk = topk;
+    a.kc = static_cast<const std::uint8_t*>(up(kc.data(), kc.size()));
+    a.vc = static_cast<const std::uint8_t*>(up(vc.data(), vc.size()));
+    a.ks = static_cast<const float*>(up(ks.data(), ks.size() * 4));
+    a.vs = static_cast<const float*>(up(vs.data(), vs.size() * 4));
+    a.sel = static_cast<const std::int32_t*>(up(sel.data(), sel.size() * 4));
+    a.scale = 1.0f / 16.0f;
+    Check(hipMalloc(&a.partial, static_cast<std::size_t>(T) * H * gpu::kMaxAttnChunks * (D + 2) * 4), "malloc");
+    bf16 *o1, *o2;
+    Check(hipMalloc(&o1, static_cast<std::size_t>(T) * H * D * 2), "malloc");
+    Check(hipMalloc(&o2, static_cast<std::size_t>(T) * H * D * 2), "malloc");
+    a.ldo = H * D;
+    auto run = [&](int path, bf16* out, int reps) {
+      a.path = path;
+      a.out = out;
+      hipEvent_t e0, e1;
+      Check(hipEventCreate(&e0), "ev");
+      Check(hipEventCreate(&e1), "ev");
+      gpu::AttentionRows(a, st);
+      Check(hipEventRecord(e0, st), "ev");
+      for (int i = 0; i < reps; ++i) gpu::AttentionRows(a, st);
+      Check(hipEventRecord(e1, st), "ev");
+      Check(hipEventSynchronize(e1), "ev");
+      float ms = 0;
+      Check(hipEventElapsedTime(&ms, e0, e1), "ev");
+      return ms / reps;
+    };
+    const float t1 = run(1, o1, 5), t2 = run(2, o2, 5);
+    std::vector<std::uint16_t> r1(static_cast<std::size_t>(T) * H * D), r2(r1.size());
+    Check(hipMemcpy(r1.data(), o1, r1.size() * 2, hipMemcpyDeviceToHost), "copy");
+    Check(hipMemcpy(r2.data(), o2, r2.size() * 2, hipMemcpyDeviceToHost), "copy");
+    auto f = [](std::uint16_t b) { std::uint32_t u = static_cast<std::uint32_t>(b) << 16; float x; std::memcpy(&x, &u, 4); return x; };
+    double md = 0, mr = 0, se = 0, sr = 0;
+    std::size_t ulp1 = 0, big = 0;
+    for (std::size_t i = 0; i < r1.size(); ++i) {
+      const double x = f(r1[i]), y = f(r2[i]);
+      md = std::max(md, std::fabs(x - y));
+      mr = std::max(mr, std::fabs(x));
+      se += (x - y) * (x - y), sr += x * x;
+      const int du = std::abs(static_cast<int>(r1[i]) - static_cast<int>(r2[i]));
+      ulp1 += du == 1;
+      big += du > 1;
+    }
+    std::printf("attn T=%d pos0=%d: chunks %.3f ms, wmma %.3f ms; maxdiff %.3g (max %.3g), rel rms %.3g, "
+                "1-ulp %zu, >1-ulp %zu of %zu\n",
+                T, pos0, t1, t2, md, mr, std::sqrt(se / sr), ulp1, big, r1.size());
+    return 0;
+  }
   if (argc > 1 && !std::strcmp(argv[1], "--wide")) {
     // WideStep (write + 2 reads) against WideWrite + WideRead x2, byte for byte.
     const int T = 3, NS = 3, D = 3072;

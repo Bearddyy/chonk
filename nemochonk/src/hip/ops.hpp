@@ -209,6 +209,7 @@ struct IdxArgs {
 void IndexerTopK(const IdxArgs& a, hipStream_t stream);
 
 inline constexpr int kMaxAttnChunks = 16;  // topk <= 16 * 128
+inline constexpr int kAttnWmmaRows = 64;  // AttentionRows: rows from which one WMMA block per row is used
 struct AttnRowsArgs {
   const bf16* q;  // [T][ldq], heads at h * D
   int ldq;
@@ -222,6 +223,7 @@ struct AttnRowsArgs {
   float* partial;           // [T][H][kMaxAttnChunks][D + 2]
   bf16* out;                // [T][ldo]
   int ldo;
+  int path = 0;             // 0 auto, 1 split-chunk kernels, 2 WMMA row kernel
 };
 void AttentionRows(const AttnRowsArgs& a, hipStream_t stream);
 

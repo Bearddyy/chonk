@@ -1,5 +1,6 @@
 // NemoChonk device operators: first, correctness-oriented versions (stage 5). Rounding points follow the
 // CPU reference (ref/nemochonk_ref.py), which follows Mistral's stack.
+#include <cstring>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -847,7 +848,8 @@ __device__ __forceinline__ void TileStoreB(const TileRaw<F, VPT>& r, std::uint16
 }
 
 // Block tile BR = RW*WT*16 rows x BC = CW*WN*16 columns; waves in an RW x CW grid. P = groups prefetched ahead.
-template <Fmt F, int RW, int CW, int WT, int WN, int P, bool Expert>
+// ColFast (experts): blockIdx.x = column tile, blockIdx.y = work item; else the reverse.
+template <Fmt F, int RW, int CW, int WT, int WN, int P, bool Expert, bool ColFast = false>
 __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
   constexpr int NT = RW * CW * 32, BR = RW * WT * 16, BC = CW * WN * 16;
   constexpr int ACH = (BR * 4 + NT - 1) / NT;  // 16-byte A chunks per thread per group
@@ -865,19 +867,32 @@ __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
   int rows, first;
   std::int32_t base = 0;
   if constexpr (Expert) {
-    if (static_cast<int>(blockIdx.x) >= *a.work_count) return;
-    const ExpertWork w = a.work[blockIdx.x];
+    const int item = ColFast ? blockIdx.y : blockIdx.x;
+    if (item >= *a.work_count) return;
+    const ExpertWork w = a.work[item];
     wb += static_cast<std::size_t>(w.expert) * a.m.w_stride;
     sb += static_cast<std::size_t>(w.expert) * a.m.s_stride;
     rows = w.count;
     first = 0;
     base = w.first;
+  }
+  int ctile;
+  if constexpr (Expert) {
+    ctile = ColFast ? blockIdx.x : blockIdx.y;
   } else {
-    rows = a.tokens - blockIdx.x * BR;
-    first = blockIdx.x * BR;
+    // 1-D grid in bands of kBand row tiles: a band sweeps every column tile, so its A rows stay cached while each
+    // weight tile is read once per band.
+    constexpr int kBand = 8;
+    const int rt = (a.tokens + BR - 1) / BR, ct = (a.m.n + BC - 1) / BC;
+    const int id = blockIdx.x, band = id / (kBand * ct), b0 = band * kBand, gr = min(kBand, rt - b0);
+    const int inside = id - band * kBand * ct;
+    ctile = inside / gr;
+    const int rtile = b0 + inside % gr;
+    rows = a.tokens - rtile * BR;
+    first = rtile * BR;
   }
   const int n = a.m.n, k = a.m.k, groups = k / 32;
-  const int c0 = blockIdx.y * BC;
+  const int c0 = ctile * BC;
 
   // A chunks: id = row * 4 + quarter (8 bf16 each). Source element offsets and LDS destinations.
   std::size_t aoff[ACH];
@@ -926,13 +941,14 @@ __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
       // Stage group g (its loads were issued P groups ago), then refill the slot with group g + P.
 #pragma unroll
       for (int i = 0; i < ACH; ++i)
-        if (adst[i] >= 0) *reinterpret_cast<U32x4*>(&As[buf][adst[i]]) = ar[p][i];
+        if ((BR * 4) % NT == 0 || adst[i] >= 0) *reinterpret_cast<U32x4*>(&As[buf][adst[i]]) = ar[p][i];
       TileStoreB<F, VPT>(br[p], &Bs[buf][bcol * kTileLd + bk], &Ss[buf][bcol], lead);
-      if (g + P < groups) {
+      // Refill unconditionally (the last P refills re-read the final group): branch-free code keeps the
+      // compiler's waitcnt tracking exact, so only the oldest loads are waited for.
+      const int gn = min(g + P, groups - 1);
 #pragma unroll
-        for (int i = 0; i < ACH; ++i) ar[p][i] = *reinterpret_cast<const U32x4*>(a.x + aoff[i] + (g + P) * 32);
-        TileLoadB<F, VPT>(br[p], wrow, scol, g + P, lead);
-      }
+      for (int i = 0; i < ACH; ++i) ar[p][i] = *reinterpret_cast<const U32x4*>(a.x + aoff[i] + gn * 32);
+      TileLoadB<F, VPT>(br[p], wrow, scol, gn, lead);
       LdsBarrier();
       if (live > 0) {
         Acc part[WT][WN];
@@ -1000,13 +1016,17 @@ template <Fmt F, int P>
 void TileGemmP(const GemmArgs& a, hipStream_t stream) {
   if (a.m.experts) {
     constexpr int RW = 1, CW = 8, WT = kExpertTile / 16, WN = 2;
-    const dim3 grid(a.max_work, (a.m.n + CW * WN * 16 - 1) / (CW * WN * 16));
-    TileGemmKernel<F, RW, CW, WT, WN, P, true><<<grid, RW * CW * 32, 0, stream>>>(a);
+    const int tiles = (a.m.n + CW * WN * 16 - 1) / (CW * WN * 16);
+    static const char* order_env = std::getenv("NEMOCHONK_EXPERT_ORDER");  // 0: work items fastest (A/B)
+    if (!(order_env && *order_env == '0'))
+      TileGemmKernel<F, RW, CW, WT, WN, P, true, true><<<dim3(tiles, a.max_work), RW * CW * 32, 0, stream>>>(a);
+    else
+      TileGemmKernel<F, RW, CW, WT, WN, P, true><<<dim3(a.max_work, tiles), RW * CW * 32, 0, stream>>>(a);
     return;
   }
   constexpr int RW = 2, CW = 4, WT = 4, WN = 2;
-  const dim3 grid((a.tokens + RW * WT * 16 - 1) / (RW * WT * 16), (a.m.n + CW * WN * 16 - 1) / (CW * WN * 16));
-  TileGemmKernel<F, RW, CW, WT, WN, P, false><<<grid, RW * CW * 32, 0, stream>>>(a);
+  const int blocks = ((a.tokens + RW * WT * 16 - 1) / (RW * WT * 16)) * ((a.m.n + CW * WN * 16 - 1) / (CW * WN * 16));
+  TileGemmKernel<F, RW, CW, WT, WN, P, false><<<blocks, RW * CW * 32, 0, stream>>>(a);
 }
 template <Fmt F>
 void TileGemmFmt(const GemmArgs& a, hipStream_t stream) {
@@ -1908,6 +1928,148 @@ __global__ __launch_bounds__(kAttnChunk) void AttnRowsKernel(AttnRowsArgs a) {
   }
 }
 
+// Sparse MQA attention on WMMA for many rows: one block (4 waves) per row streams its keys in chunks of
+// kAwKeys with an online softmax. S = Q K^T (bf16 Q, K decoded exactly with its power-of-two scale), f32 softmax,
+// O = P V with P split into bf16 hi + lo (about 16 mantissa bits) and V decoded exactly into a transposed LDS tile.
+constexpr int kAwKeys = 64;
+template <int H, int D>
+__global__ __launch_bounds__(128) void AttnWmmaKernel(AttnRowsArgs a) {
+  static_assert(H == 16 && D % 128 == 0, "AttnWmma shape");
+  constexpr int KS = D / 16;        // QK k-steps
+  constexpr int DFW = D / 16 / 4;   // d fragments per wave
+  constexpr int QLD = D + 8, VLD = kAwKeys + 8, PLD = kAwKeys + 8;
+  __shared__ __attribute__((aligned(16))) std::uint16_t Qs[H * QLD];
+  __shared__ __attribute__((aligned(16))) std::uint16_t Vt[D * VLD];
+  __shared__ __attribute__((aligned(16))) std::uint16_t Ph[H * PLD];
+  __shared__ __attribute__((aligned(16))) std::uint16_t Pl[H * PLD];
+  __shared__ float red[4][H];
+  __shared__ float ms[H], ls[H], al[H];
+  __shared__ int pos[kAwKeys];
+  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, sl = lane & 15, half = lane >> 4;
+  const int ctx = a.pos0 + t + 1;
+  const bool dense = ctx <= a.topk;
+  const int count = dense ? ctx : a.topk;
+  for (int i = tid; i < H * D / 8; i += 128) {
+    const int h = i / (D / 8), d8 = i % (D / 8);
+    *reinterpret_cast<U32x4*>(&Qs[h * QLD + d8 * 8]) =
+        *reinterpret_cast<const U32x4*>(a.q + static_cast<std::size_t>(t) * a.ldq + h * D + d8 * 8);
+  }
+  if (tid < H) ms[tid] = -FLT_MAX, ls[tid] = 0.0f;
+  Acc o[DFW];
+#pragma unroll
+  for (int j = 0; j < DFW; ++j) o[j] = Acc{};
+
+  for (int c0 = 0; c0 < count; c0 += kAwKeys) {
+    const int n = min(kAwKeys, count - c0);
+    if (tid < kAwKeys) {
+      const int idx = c0 + tid;
+      pos[tid] = tid < n ? (dense ? idx : a.sel[static_cast<std::size_t>(t) * a.topk + idx]) : 0;
+    }
+    __syncthreads();
+    // V tile, transposed: task = (key pair, 32-wide d segment); each writes 32 (d, pair) words.
+#pragma unroll
+    for (int r = 0; r < (kAwKeys / 2) * (D / 32) / 128; ++r) {
+      const int task = tid + r * 128, kp = task % (kAwKeys / 2), seg = task / (kAwKeys / 2);
+      const int k0 = pos[2 * kp], k1 = pos[2 * kp + 1];
+      const float s0 = a.vs[static_cast<std::size_t>(k0) * (D / 128) + seg * 32 / 128] * 256.0f;
+      const float s1 = a.vs[static_cast<std::size_t>(k1) * (D / 128) + seg * 32 / 128] * 256.0f;
+      const U32x4* v0 = reinterpret_cast<const U32x4*>(a.vc + static_cast<std::size_t>(k0) * D + seg * 32);
+      const U32x4* v1 = reinterpret_cast<const U32x4*>(a.vc + static_cast<std::size_t>(k1) * D + seg * 32);
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const U32x4 x0 = v0[hh], x1 = v1[hh];
+        std::uint32_t d0[8], d1[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          Fp8x4ToBf(x0[q], s0, d0 + 2 * q);
+          Fp8x4ToBf(x1[q], s1, d1 + 2 * q);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int d = seg * 32 + hh * 16 + 2 * e;
+          *reinterpret_cast<std::uint32_t*>(&Vt[d * VLD + 2 * kp]) = __builtin_amdgcn_perm(d1[e], d0[e], 0x05040100u);
+          *reinterpret_cast<std::uint32_t*>(&Vt[(d + 1) * VLD + 2 * kp]) =
+              __builtin_amdgcn_perm(d1[e], d0[e], 0x07060302u);
+        }
+      }
+    }
+    // S for this wave's 16 keys: B = K rows read straight from the cache, decoded with their scale.
+    const int kk = w * 16 + sl, kpos = pos[kk];
+    const std::uint8_t* kr = a.kc + static_cast<std::size_t>(kpos) * D;
+    Acc sacc = Acc{};
+#pragma unroll 4
+    for (int st = 0; st < KS; ++st) {
+      const float ksc = a.ks[static_cast<std::size_t>(kpos) * (D / 128) + st / 8] * 256.0f;
+      const U32x4 x = *reinterpret_cast<const U32x4*>(kr + st * 16);
+      union {
+        Frag f;
+        std::uint32_t u[8];
+      } b;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) Fp8x4ToBf(x[q], ksc, b.u + 2 * q);
+      const Frag qa = LoadFrag(reinterpret_cast<const bf16*>(&Qs[sl * QLD + st * 16]));
+      sacc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa, b.f, sacc);
+    }
+    // Online softmax. sacc[l]: head 2l + half, key kk.
+    const bool kvalid = kk < n;
+    float sv[8];
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      sv[l] = kvalid ? sacc[l] * a.scale : -FLT_MAX;
+      float m = sv[l];
+#pragma unroll
+      for (int o2 = 1; o2 < 16; o2 <<= 1) m = fmaxf(m, __shfl_xor(m, o2, 32));
+      if (sl == 0) red[w][2 * l + half] = m;
+    }
+    __syncthreads();
+    if (tid < H) {
+      const float cm = fmaxf(fmaxf(red[0][tid], red[1][tid]), fmaxf(red[2][tid], red[3][tid]));
+      const float mo = ms[tid], mn = fmaxf(mo, cm);
+      al[tid] = expf(mo - mn);
+      ms[tid] = mn;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      const int h = 2 * l + half;
+      const float pv = kvalid ? expf(sv[l] - ms[h]) : 0.0f;
+      float sum = pv;
+#pragma unroll
+      for (int o2 = 1; o2 < 16; o2 <<= 1) sum += __shfl_xor(sum, o2, 32);
+      if (sl == 0) red[w][h] = sum;
+      const bf16 hi = ToBf(pv);
+      Ph[h * PLD + kk] = hi;
+      Pl[h * PLD + kk] = ToBf(pv - Bf(hi));
+    }
+    __syncthreads();
+    if (tid < H) ls[tid] = ls[tid] * al[tid] + ((red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]));
+    // O = O * alpha + P V for this wave's d fragments.
+#pragma unroll
+    for (int j = 0; j < DFW; ++j)
+#pragma unroll
+      for (int l = 0; l < 8; ++l) o[j][l] *= al[2 * l + half];
+#pragma unroll
+    for (int st = 0; st < kAwKeys / 16; ++st) {
+      const Frag ph = LoadFrag(reinterpret_cast<const bf16*>(&Ph[sl * PLD + st * 16]));
+      const Frag pl = LoadFrag(reinterpret_cast<const bf16*>(&Pl[sl * PLD + st * 16]));
+#pragma unroll
+      for (int j = 0; j < DFW; ++j) {
+        const Frag vb = LoadFrag(reinterpret_cast<const bf16*>(&Vt[((w * DFW + j) * 16 + sl) * VLD + st * 16]));
+        o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ph, vb, o[j]);
+        o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pl, vb, o[j]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int j = 0; j < DFW; ++j)
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      const int h = 2 * l + half, d = (w * DFW + j) * 16 + sl;
+      a.out[static_cast<std::size_t>(t) * a.ldo + h * D + d] = ToBf(o[j][l] / ls[h]);
+    }
+}
+
 __global__ void AttnRowsCombineKernel(AttnRowsArgs a, int H, int D) {
   const int h = blockIdx.x, t = blockIdx.y;
   const int ctx = a.pos0 + t + 1;
@@ -2181,6 +2343,15 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
 void AttentionRows(const AttnRowsArgs& a, hipStream_t stream) {
   if (a.H != 16 || a.D != 256 || a.topk > kMaxAttnChunks * kAttnChunk)
     throw std::invalid_argument("AttentionRows: shape");
+  static const char* mode = std::getenv("NEMOCHONK_ATTN");
+  // NEMOCHONK_ATTN=chunks / =wmma forces one path for every T (A/B checks).
+  const bool forced_wmma = mode && !std::strcmp(mode, "wmma"), forced_chunks = mode && !std::strcmp(mode, "chunks");
+  const bool wmma = a.path == 2 || (a.path == 0 && (forced_wmma || (a.T >= kAttnWmmaRows && !forced_chunks)));
+  if (wmma) {
+    AttnWmmaKernel<16, 256><<<a.T, 128, 0, stream>>>(a);
+    LAUNCH_CHECK("AttentionRows");
+    return;
+  }
   AttnRowsKernel<16, 256><<<dim3(kMaxAttnChunks, a.T), kAttnChunk, 0, stream>>>(a);
   AttnRowsCombineKernel<<<dim3(a.H, a.T), 256, 0, stream>>>(a, a.H, a.D);
   LAUNCH_CHECK("AttentionRows");

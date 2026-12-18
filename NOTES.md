@@ -248,9 +248,43 @@ prefill, GDP rollback snapshots written by the recurrence kernel at token bounda
 ## 16K prefill profile before batched DSA (56 s): expert GEMM FP4 13.2 s (13.9 ms/call, ~4.6 TFLOPS),
 attention 11.9, indexer 9.6, Q8 GEMM 6.9, FP8 GEMM 5.8, top-k 3.3, GDP recurrence 2.2.
 
+## Prefill rework (2026-12-18, commits 9ebb84b, 330ee28, d281fd5, 5894836)
+Measured with `build/prof.sh hay65k.txt` (probe, 70,490-token prompt, rocprofv3 kernel stats) unless noted.
+- **Tile GEMM** (`TileGemmKernel`): block decodes a 32-wide weight slab into LDS once (FP4 via v_perm tables with
+  the E8M0 scale on a per-group partial accumulator, Q8 the same; FP8/BF16 folded exactly), next P=4 groups of
+  raw loads in flight in a register ring. Lessons: (1) `__syncthreads()` emits `s_waitcnt vmcnt(0)` and kills any
+  prefetch: use `LdsBarrier()` (lgkmcnt(0) + s_barrier). (2) arrays of HIP `uint4` are not SROA'd (scratch): use
+  `ext_vector_type`. (3) the refill must be branch-free (clamped group index) or the waitcnt merge goes
+  conservative; codegen was fragile (2x swings from unrelated edits) until this. Old kernel: `GemmReference`,
+  `NEMOCHONK_GEMM_REF=1`. Bench: `nemochonk_gemv_bench --gemm T skew [--only name]` (TILED=1 for experts).
+  Dense 20-30 TFLOPS (3-4x old), bit-exact vs old; experts e1/e2 2.6x/3.2x (rel 1e-6, scale order).
+- Dense grid in bands of 8 row tiles (A stays cached at T=4096); expert grid column-tile fastest.
+- **Pass 4096** tokens (engine `PassTokens()`, `NEMOCHONK_PASS`; adapter `kPrefillPass`). Scratch ~2 GB.
+- **AttnWmmaKernel**: one 4-wave block per row, 64-key chunks, online softmax, QK and PV on WMMA (P as bf16
+  hi+lo). Rows >= 64 (`NEMOCHONK_ATTN=chunks|wmma` forces). `--attn T pos0`: T=4096 at 66K 146 -> 21 ms.
+- **GDP prefill**: GdpPrepKernel (parallel per token/head) + GdpRowsKernel (one wave per 8 state rows), bit-identical
+  to the old recurrence. 9.5 s -> 3.9 s at 70K. `NEMOCHONK_GDP_ROWS_FROM` (default 16 tokens).
+- **Indexer stored scores** for T <= 64 (decode): scores once into [T][capacity], radix passes over the buffer.
+  T=1: 65K 0.49 -> 0.11 ms, 300K 2.46 -> 0.33 ms per layer. `NEMOCHONK_IDX_STORED=0` disables.
+- Results (probe, Q8 default):
+| prompt | prefill before today | now | decode at depth before | now |
+|---|---|---|---|---|
+| 3K | 495 tok/s | 1273 tok/s | 32.8 | 32.7 |
+| 16.9K | 508 | ~1050 | 31.3 | 31.1 |
+| 70.5K | 492 (143 s) | 1263 (55.8 s) | 28.6 | 31.2 |
+- Server (`build/serve_run.sh`): api_test 5/5, cache_test 10/10, needles 16K and 64K (depths 0.1/0.5/0.9) pass
+  at pass 4096 + WMMA attention (server prefill 964 tok/s at 69K before the GDP change). BF16 primes 24/24 after each
+  step (also with WMMA attention forced), 3K needle correct.
+- 70K profile now (58 s): expert GEMM 16.8 s, Q8 GEMM 11.3, FP8 GEMM 7.8, indexer 5 passes 7.2 (grows with
+  depth^2), GDP 3.9, attention 2.9, WideStep 1.8, ActQuant 1.8, GdpConv 1.4.
+- Tiled expert layout (bench only): e2 2x faster; needs loader conversion + a lane-per-column decode GEMV.
+
 ## Next step
 User priority: long-context agent/coding sessions (tests from ~69K, sessions up to 500K).
-1. Prefill: expert GEMM (4.6 TFLOPS -> 25+), Q8/FP8 GEMMs, GDP recurrence split across blocks. Re-profile first.
-2. Decode at depth: launch overhead (HIP graphs), MALL prefetch side stream, indexer at 500K.
-3. Context default past 256K for 500K sessions; test 128K.
-4. MTP (stage 9). 5. Stage 6 rest (effort max, rollback, quality report), stage 7 baselines, stage 10 service.
+1. MTP (stage 9): checkpoint has `mtp_layers.0` (DSA attention + 512-expert MoE), depth 3. Needs MTP forward,
+   draft/verify loop (verify T = 4 rows through GEMV path), GDP/conv state snapshots per verified position.
+2. Decode launch overhead: HIP graphs (~940 launches/token, ~3.7 ms idle measured earlier).
+3. Prefill: indexer passes for large T (candidate list after 2 radix passes: 5 -> 3 score passes; dominant at
+   500K), tiled expert layout, GEMM tiles toward 35+ TFLOPS.
+4. Context default past 256K for 500K sessions; test 128K. Stage 6 rest (effort max, rollback, quality report),
+   stage 7 baselines, stage 10 service.

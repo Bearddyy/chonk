@@ -454,3 +454,53 @@ Tokens are identical to plain greedy in all four runs.
 - Restarted the llama-swap user service. First request: load plus answer in 27 s, decode 50 tok/s.
 - To deploy a new build: deploy/pin.sh, then unload the model in llama-swap (curl 127.0.0.1:8080/unload).
 - Before benchmarking from ~/repos/chonk, unload first (two copies would not fit in memory).
+
+### Prefill at depth (2026-12-18)
+- Indexer cost model (4 heads x 128 dims, top 2048).
+  - Before: 5 radix passes that each recompute all T x ctx scores (about 9.5 TFLOPS effective).
+  - Now: scores are computed once per block of rows into an f32 buffer, then the passes read that buffer.
+  - The budget is NEMOCHONK_IDX_STORED_MB (default 2048), for the scores plus the tie list. At 1M context that gives 256 rows per block.
+  - Selections are identical: checked with `gemv_bench --idx T pos0` and IDX_CMP_ROWS=rows, which compares exactly against the 5-pass path.
+- Commits:
+  - 1eddb13: blocked stored scores for all pass sizes (prompt passes included).
+  - a257576: tie list after digit 0 (NEMOCHONK_IDX_LIST=0 disables).
+  - 1fa4139: grid with row tiles fastest (keys read once per key tile).
+
+| bench | before today | 1eddb13 (stored blocks) | a257576 (+ tie list) | 1fa4139 (+ grid swap) |
+|---|---|---|---|---|
+| 2048 x 900K | 883 ms | 386 ms | 349 ms | 330 ms |
+| 2048 x 300K | ~270 ms | 122 ms | 131 ms | 111 ms |
+
+  - With the grid swap, the 5-pass path itself drops 874 -> 582 ms at 2048 x 900K.
+- Per 256-row block at 900K (random data, rocprof):
+
+| step | time |
+|---|---|
+| scores | 20.2 ms |
+| digit-0 histogram | 5 ms |
+| list build | 7.7 ms |
+| list passes (each) | 2.3 ms |
+| compact | 2 ms |
+
+  - The score kernel runs at about 11.7 TFLOPS; WMMA is only ~4.4 ms of its time, and FP8->f16 key conversion 1.3 ms. The rest is the per-element epilogue (relu, weight, 4-head sum, scattered stores of 0.92 GB). A rewrite could maybe reach 10-12 ms.
+  - Tried without gain: DPP quad permutes for the head sum (no change); fusing the digit-0 histogram into the score kernel (slower).
+- Experts in the tiled layout (17cc91f):
+  - Prefill expert GEMM on a 16.9K prompt: 4.11 -> 3.41 s.
+  - Decode GEMV for the tiled layout (lane = row) runs at the same speed as row-major.
+- Prefill results:
+  - Probe, 16.9K prompt: 1328 -> 1388 tok/s.
+  - Probe, 262K C++ prompt (build/code250k.txt): 1073 tok/s at 1eddb13 (tie list off), 1097 with the tie list at a257576 (before tiled experts and the grid swap).
+  - Server, 128K needle: prefill 1233 tok/s at 1eddb13.
+- Where prefill time goes at shallow depth (16.9K prompt, kernel time):
+
+| kernel | share |
+|---|---|
+| expert GEMM | 29% |
+| Q8 GEMM (GDP) | 23%, ~27 TFLOPS |
+| FP8 GEMM | 16% |
+| GdpRows | 6% |
+| attention | 5% |
+| WideStep | 3.5% |
+| ActQuant | 3.5% (could fuse into the GEMM A-load) |
+
+  - Bigger passes help little: NEMOCHONK_PASS=16384 gives +3%.

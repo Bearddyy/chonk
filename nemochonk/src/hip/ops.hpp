@@ -49,6 +49,7 @@ struct GemvArgs {
   const std::int32_t* ids = nullptr;
   int slots = 0;
   int x_div = 1;
+  const std::int32_t* row_ids = nullptr;  // dense, one token: output row i is weight row row_ids[i] (device)
   bool act_quant = false;    // fake-quantise x to MXFP8 per 32 (Mistral's dynamic activation quant)
   bf16* xq = nullptr;        // act_quant scratch: [rows of x used][k]
   Epi epi = Epi::kBf16;
@@ -244,7 +245,10 @@ struct AttnRowsArgs {
 void AttentionRows(const AttnRowsArgs& a, hipStream_t stream);
 
 // argmax of f32 logits [n] -> idx (int32, device).
-void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream);
+// *idx = index of the largest logit (lowest index on ties), or map[index] when map is given.
+void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, const std::int32_t* map = nullptr);
+// dst[0..vocab) = -inf except dst[map[i]] = src[i] for i < n.
+void ExpandLogits(const float* src, int n, const std::int32_t* map, float* dst, int vocab, hipStream_t stream);
 
 }  // namespace nemochonk::gpu
 #endif

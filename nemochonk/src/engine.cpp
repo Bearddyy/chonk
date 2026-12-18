@@ -167,6 +167,10 @@ struct BlockW {
 struct MtpW {
   Mat linear;
   Mat head;  // drafts' copy of the LM head in MXFP4 (half the bytes of the trunk's Q8_0); empty: the trunk's
+  // head_n > 0: head holds only the rows of the token ids head_ids[head_n] (draft_vocab.inc); drafts score those.
+  const std::int32_t* head_ids = nullptr;
+  int head_n = 0;
+  Mat head_full;  // with head_n: the whole head in MXFP4, for the session's extra ids
   const bf16 *norm_e, *norm_h, *attn_norm, *sc_norm, *ffn_norm, *out_norm;
   const float* one;  // [1] = 1: single-stream residual steps
   DsaW dsa;
@@ -208,6 +212,11 @@ class Loader {
   void Copy(const void* host_in_mapping, std::size_t bytes, void* dev) {
     std::string error;
     if (!up_->CopyMapped(host_in_mapping, bytes, dev, &error)) throw std::runtime_error("weight upload: " + error);
+  }
+  const std::int32_t* Ints(const std::vector<std::int32_t>& v) {
+    void* d = m_.mem.Get(v.size() * 4);
+    Check(hipMemcpy(d, v.data(), v.size() * 4, hipMemcpyHostToDevice), "hipMemcpy");
+    return static_cast<const std::int32_t*>(d);
   }
   const float* Floats(const std::vector<float>& v) {
     void* d = m_.mem.Get(v.size() * 4);
@@ -323,12 +332,16 @@ class Loader {
 
   // A BF16 matrix in MXFP4: per 32 a power-of-two scale and E2M1 elements, the scale of the two candidates
   // (no clipping, or one step finer with the largest values clipped to 6) with the smaller squared error.
-  Mat Fp4Matrix(const std::string& name) {
+  // rows: only these source rows, in this order.
+  Mat Fp4Matrix(const std::string& name, const std::vector<std::int32_t>* rows = nullptr) {
     const auto& t = ck_.Get(name + ".weight");
     if (t.dtype != D::kBF16 || t.shape.size() != 2) throw std::runtime_error(name + ": expected a BF16 matrix");
     Mat m;
     m.fmt = Fmt::kFp4;
-    m.n = static_cast<int>(t.shape[0]);
+    m.n = rows ? static_cast<int>(rows->size()) : static_cast<int>(t.shape[0]);
+    if (rows)
+      for (const auto r : *rows)
+        if (r < 0 || r >= static_cast<std::int64_t>(t.shape[0])) throw std::runtime_error(name + ": row out of range");
     m.k = static_cast<int>(t.shape[1]);
     const int groups = m.k / 32;
     const auto* src = reinterpret_cast<const std::uint16_t*>(t.data);
@@ -343,10 +356,11 @@ class Loader {
       return c;
     };
     ParallelFor(m.n, [&](std::size_t i) {
+      const std::size_t si = rows ? static_cast<std::size_t>((*rows)[i]) : i;
       for (int g = 0; g < groups; ++g) {
         float x[32], amax = 0.0f;
         for (int j = 0; j < 32; ++j) {
-          x[j] = Bf16ToF32(src[i * m.k + g * 32 + j]);
+          x[j] = Bf16ToF32(src[si * m.k + g * 32 + j]);
           amax = std::max(amax, std::fabs(x[j]));
         }
         int best_e = -127;
@@ -546,8 +560,22 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
     t.one = L.Floats({1.0f});
     t.dsa = load_dsa(p + "attention.");
     t.moe = load_moe(p);
-    if (const char* h = std::getenv("NEMOCHONK_MTP_HEAD"); !(h && std::string(h) == "trunk"))
-      t.head = L.Fp4Matrix("output");
+    if (const char* h = std::getenv("NEMOCHONK_MTP_HEAD"); !(h && std::string(h) == "trunk")) {
+      // Drafts score a frequency-ranked subset of the vocabulary (8x fewer head bytes); verify scores all of it,
+      // so output is unchanged. NEMOCHONK_DRAFT_VOCAB=full drafts over the whole vocabulary.
+      static const std::vector<std::int32_t> kDraftIds = {
+#include "draft_vocab.inc"
+      };
+      const char* dv = std::getenv("NEMOCHONK_DRAFT_VOCAB");
+      if (dv && std::string(dv) == "full") {
+        t.head = L.Fp4Matrix("output");
+      } else {
+        t.head = L.Fp4Matrix("output", &kDraftIds);
+        t.head_full = L.Fp4Matrix("output");
+        t.head_ids = L.Ints(kDraftIds);
+        t.head_n = static_cast<int>(kDraftIds.size());
+      }
+    }
     identity_ += "mtp=rows\n";
   }
   L.Finish();
@@ -583,6 +611,16 @@ std::unique_ptr<Session> Engine::NewSession(int capacity) {
     s->is.push_back(static_cast<float*>(s->mem.Get(cap * 4)));
   }
   s->frontier = static_cast<bf16*>(s->mem.Get(2 * static_cast<std::size_t>(c.streams) * c.dim));
+  if (mtp_ && m_->mtp.head_n) {
+    const MtpW& t = m_->mtp;
+    s->draft_map = static_cast<std::int32_t*>(s->mem.Get(4ul * (t.head_n + kMaxDraftExtra)));
+    Check(hipMemcpy(s->draft_map, t.head_ids, 4ul * t.head_n, hipMemcpyDeviceToDevice), "draft map");
+    s->draft_extra_ids.reserve(kMaxDraftExtra);
+    s->draft_seen.assign((c.vocab + 63) / 64, 0);
+    std::vector<std::int32_t> ids(t.head_n);
+    Check(hipMemcpy(ids.data(), t.head_ids, 4ul * t.head_n, hipMemcpyDeviceToHost), "draft map");
+    for (const auto id : ids) s->draft_seen[id >> 6] |= 1ull << (id & 63);
+  }
   return s;
 }
 
@@ -753,12 +791,16 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
     gpu::RmsNormRows(m_->emb, Dm, x->TOKM + k, 1, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
     gpu::RmsNormRows(k ? x->HM : x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
     MtpPass(s, s.pos + k, 1, true, false);
+    const int dn = t.head_n + static_cast<int>(s.draft_extra_ids.size());
+    if (t.head_n && pick) gpu::ExpandLogits(x->LOGITS + c.vocab, dn, s.draft_map, x->LOGITS, c.vocab, st);
     if (pick) {
       Check(hipMemcpyAsync(host.data(), x->LOGITS, c.vocab * 4, hipMemcpyDeviceToHost, st), "draft");
       Check(hipStreamSynchronize(st), "draft");
       const std::int32_t d = pick(host.data(), k);
       if (d < 0 || d >= c.vocab) throw std::invalid_argument("nemochonk: draft token out of range");
       Check(hipMemcpyAsync(x->TOKM + k + 1, &d, 4, hipMemcpyHostToDevice, st), "draft");
+    } else if (t.head_n) {
+      gpu::Argmax(x->LOGITS + c.vocab, dn, x->TOKM + k + 1, st, s.draft_map);
     } else {
       gpu::Argmax(x->LOGITS, c.vocab, x->TOKM + k + 1, st);
     }
@@ -1078,11 +1120,44 @@ void Engine::MtpPass(Session& s, int pos0, int T, bool full, bool prompt) {
   a.out[0] = {t.one, t.out_norm, x->HM, false};
   if (T != 1) throw std::logic_error("MtpPass: full passes are single rows");
   gpu::WideStep(a, T, stream_);
-  ops.gemv(t.head.w ? t.head : m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
+  if (t.head_n) {  // draft-vocabulary logits into row 1 of LOGITS (row 0 gets the expanded vocabulary if needed)
+    ops.gemv(t.head, x->HM, Dm, x->LOGITS + c.vocab, t.head_n, gpu::Epi::kF32, false, 1);
+    if (const int extra = static_cast<int>(s.draft_extra_ids.size())) {
+      gpu::GemvArgs g;
+      g.m = t.head_full;
+      g.m.n = extra;
+      g.row_ids = s.draft_map + t.head_n;
+      g.x = x->HM;
+      g.ldx = Dm;
+      g.out = x->LOGITS + c.vocab + t.head_n;
+      g.ldo = 0;
+      g.epi = gpu::Epi::kF32;
+      gpu::Gemv(g, stream_);
+    }
+  } else
+    ops.gemv(t.head.w ? t.head : m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
+}
+
+void Engine::NoteDraftTokens(Session& s, const std::int32_t* tokens, int T) {
+  if (s.draft_seen.empty()) return;
+  const std::size_t first = s.draft_extra_ids.size();
+  for (int i = 0; i < T && s.draft_extra_ids.size() < kMaxDraftExtra; ++i) {
+    const std::int32_t id = tokens[i];
+    std::uint64_t& w = s.draft_seen[id >> 6];
+    if (w >> (id & 63) & 1) continue;
+    w |= 1ull << (id & 63);
+    s.draft_extra_ids.push_back(id);  // reserved: the address is stable for the async copy below
+  }
+  const std::size_t n = s.draft_extra_ids.size() - first;
+  if (n)
+    Check(hipMemcpyAsync(s.draft_map + m_->mtp.head_n + first, s.draft_extra_ids.data() + first, 4 * n,
+                         hipMemcpyHostToDevice, stream_),
+          "draft map");
 }
 
 void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify, bool prompt,
                    const std::function<void(const BlockDump&)>& dump) {
+  NoteDraftTokens(s, tokens, T);
   const Config& c = cfg_;
   Scratch* x = GetScratch(c, s.capacity);
   hipStream_t st = stream_;

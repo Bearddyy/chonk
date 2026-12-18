@@ -402,7 +402,8 @@ __device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
   const char* sr[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) {
-    const int row = min(row0 + r, a.m.n - 1);
+    int row = min(row0 + r, a.m.n - 1);
+    if (a.row_ids) row = a.row_ids[row];
     wr[r] = wb + static_cast<std::size_t>(row) * rb;
     sr[r] = sb + static_cast<std::size_t>(row) * sbytes;
   }
@@ -2281,7 +2282,17 @@ __global__ void AttnRowsCombineKernel(AttnRowsArgs a, int H, int D) {
   }
 }
 
-__global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std::int32_t* idx) {
+__global__ void FillKernel(float* dst, int n, float v) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = v;
+}
+__global__ void ScatterKernel(const float* src, int n, const std::int32_t* map, float* dst) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[map[i]] = src[i];
+}
+
+__global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std::int32_t* idx,
+                                                     const std::int32_t* map) {
   __shared__ float bv[32];
   __shared__ int bi[32];
   float v = -FLT_MAX;
@@ -2299,7 +2310,7 @@ __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std:
   if (threadIdx.x == 0) {
     for (int w = 1; w < 32; ++w)
       if (bv[w] > v || (bv[w] == v && bi[w] < id)) v = bv[w], id = bi[w];
-    *idx = id;
+    *idx = map ? map[id] : id;
   }
 }
 
@@ -2308,8 +2319,10 @@ __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std:
 void Gemv(const GemvArgs& in, hipStream_t stream) {
   if (in.m.k % 32 != 0) throw std::invalid_argument("Gemv: k must be a multiple of 32");
   if (!in.m.experts && in.tokens > 8) throw std::invalid_argument("Gemv: at most 8 tokens");
+  if (in.row_ids && (in.m.experts || in.tokens != 1 || in.act_quant))
+    throw std::invalid_argument("Gemv: row_ids need one dense token");
   static const bool use_ref = std::getenv("NEMOCHONK_GEMV_REF") != nullptr;  // A/B against the first version
-  if (use_ref) {
+  if (use_ref && !in.row_ids) {
     GemvReference(in, stream);
     return;
   }
@@ -2596,9 +2609,15 @@ void SparseAttention(const AttnArgs& a, hipStream_t stream) {
   LAUNCH_CHECK("SparseAttention");
 }
 
-void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream) {
-  ArgmaxKernel<<<1, 1024, 0, stream>>>(logits, n, idx);
+void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, const std::int32_t* map) {
+  ArgmaxKernel<<<1, 1024, 0, stream>>>(logits, n, idx, map);
   LAUNCH_CHECK("Argmax");
+}
+
+void ExpandLogits(const float* src, int n, const std::int32_t* map, float* dst, int vocab, hipStream_t stream) {
+  FillKernel<<<(vocab + 255) / 256, 256, 0, stream>>>(dst, vocab, -INFINITY);
+  ScatterKernel<<<(n + 255) / 256, 256, 0, stream>>>(src, n, map, dst);
+  LAUNCH_CHECK("ExpandLogits");
 }
 
 }  // namespace nemochonk::gpu

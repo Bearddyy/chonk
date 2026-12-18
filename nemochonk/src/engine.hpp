@@ -55,6 +55,9 @@ class SessionHooks {
 };
 
 // One sequence's recurrent and attention state.
+// Most extra draft-vocabulary ids a session tracks (see Session::draft_map).
+inline constexpr std::size_t kMaxDraftExtra = 65536;
+
 struct Session {
   int pos = 0;
   bool coherent = true;             // false while restoring or after a failed forward
@@ -67,6 +70,11 @@ struct Session {
   // [cap][128]. MTP row r holds the MTP layer's keys for token r and the trunk's hidden state at r - 1.
   std::vector<std::uint8_t*> kc, vc, ic;
   std::vector<float*> ks, vs, is;   // scales: [cap][2], [cap][2], [cap]
+  // Draft vocabulary (MTP with a subset head): the static ids, then ids this session has run that are not among
+  // them (context tokens are often copied). Kept across Reset and restores; it only affects draft acceptance.
+  std::int32_t* draft_map = nullptr;          // device [static + kMaxDraftExtra]
+  std::vector<std::int32_t> draft_extra_ids;  // host copy of the extras (reserved, never reallocated)
+  std::vector<std::uint64_t> draft_seen;      // vocab bits
   DeviceAlloc mem;
 };
 
@@ -124,6 +132,7 @@ class Engine {
   // The MTP layer over T rows at pos0 whose input rows the caller has put in scratch. full: through the head
   // (logits of the last row, its hidden state); else only the rows' keys.
   void MtpPass(Session& s, int pos0, int T, bool full, bool prompt);
+  void NoteDraftTokens(Session& s, const std::int32_t* tokens, int T);
   void MtpFrontierHidden(Session& s);
   Config cfg_;
   bool mtp_ = false;

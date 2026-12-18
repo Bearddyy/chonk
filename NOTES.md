@@ -279,12 +279,49 @@ Measured with `build/prof.sh hay65k.txt` (probe, 70,490-token prompt, rocprofv3 
   depth^2), GDP 3.9, attention 2.9, WideStep 1.8, ActQuant 1.8, GdpConv 1.4.
 - Tiled expert layout (bench only): e2 2x faster; needs loader conversion + a lane-per-column decode GEMV.
 
+## Context default 512K (2026-12-18, commit 5c49485)
+- `kDefaultContext = 524288` (runner.cpp). Server needles 128K (139.7K prompt tokens) depth 0.1 and 0.5 pass:
+  prefill 1113-1117 tok/s, decode 31.9 tok/s, no WARN/ERROR.
+
+## MTP speculative decoding (2026-12-18, commits 010737b, c2d6795, 5b9b419)
+- MTP layer (`mtp_layers.0` + `mtp_linear`, norms e/h/out): x = linear([norm_e(emb(tok)), norm_h(h)]) (FP8),
+  DSA attention (own KV/indexer rows; FP8 KV like the trunk, the checkpoint says bf16: drafts only), shortcut MoE
+  (routed on shortcut_norm(x), shared on ffn_norm(x + attn)), h' = mtp_norm(sum); logits from the LM head.
+  Trunk hidden h = final_norm(readout) (HF). Depth recurrence feeds h' back (as the reference port).
+- **MTP rows indexed by token**: row r = (token r, trunk hidden r-1). Every Forward writes rows pos0..pos0+T-1
+  (KV-only pass: linear, attn_norm, wqkv, K/V store, indexer key) so rows are final once written, like DSA rows:
+  the cache adapter treats them as one more DSA slot (`Engine::DsaSlots()`), state_abi `nemochonk-v2`, engine
+  identity `mtp=rows`. Row 0 has a zero hidden (no training analogue; harmless for drafts). Prefill cost +1.2%.
+- `Engine::Draft` (n<=3 steps; greedy argmax on device, or a host pick callback for sampling), `Verify` (T<=4 rows,
+  GEMV path, logits of every row, GDP state history per token: `GdpArgs::hist`, conv inputs `GdpConv(..., hist)`),
+  `Commit(accepted)` (copies the accepted GDP/conv state back, frontier = that row's streams).
+- GEMV launch: u/s (summation order) now follow the one-token rule for any T, so verify rows match decode bit for
+  bit (before: greedy drift at token 21). Also made T=4 verify faster (s=4 split for few long rows).
+- Runner `DecodeStep`: works on a copy of the sampler (host Accepts the returned tokens; publish via
+  CopyDrawStateFrom), greedy = exact match, sampled = standard speculative acceptance (q from the unconstrained
+  draft sampler, residual via DeferSample). Ends the step after `[TOOL_CALLS]` (in-call framing) or EOS. On by
+  default (3 drafts); `--speculative off` or `NEMOCHONK_MTP=0` disables; `--speculative mtp --max-draft N` 1..3.
+- Drafts use an MXFP4 copy of the LM head (`Loader::Fp4Matrix`, best of two pow2 scales per 32): draft 14.1 ->
+  8.6 ms per round, acceptance unchanged. `NEMOCHONK_MTP_HEAD=trunk` uses the Q8 head.
+- **Prompt passes on prefill kernels at any T** (`Engine::Prefill`, runner Prefill): a cached prefix + short tail
+  ran the tail on decode kernels (GEMV/chunked attention), which round differently: cache_test fell to 6/10
+  (also with MTP off; bisected with `--first-chunk N` in the probe, build/split2.sh). Now any split = one pass.
+- Results (probe greedy, `build/mtp_test.sh`, `build/deep_mtp.sh`; tokens identical to plain greedy in all):
+| prompt | no MTP | MTP 3 drafts | acceptance | tokens/round | draft / verify ms per round |
+|---|---|---|---|---|---|
+| 24-token primes, 128 tok | 33.1 tok/s | 55.2 tok/s | 65.9% | 2.98 | 8.6 / 43.2 |
+| 70.5K haystack, 128 tok | 31.2 | 42.6 | 48.1% | 2.46 | 9.4 / 45.7 |
+- Server with MTP (sampled defaults where not greedy): api_test 5/5, cache_test 10/10, 16K needle ok (decode
+  44.1 tok/s), sampled prompts coherent at 37-44 tok/s overall. Drafts 1/2/3 at short context (before the head
+  change): 42.4 / 47.1 / 47.1 tok/s.
+- Profile (build/prof_mtp.sh): verify T=4 is weight-bandwidth bound (experts read 4x: e1+e2 ~0.49 ms/layer vs
+  0.16 at T=1); ~10% of decode wall time is GPU idle between launches (~750 launches/token).
+
 ## Next step
 User priority: long-context agent/coding sessions (tests from ~69K, sessions up to 500K).
-1. MTP (stage 9): checkpoint has `mtp_layers.0` (DSA attention + 512-expert MoE), depth 3. Needs MTP forward,
-   draft/verify loop (verify T = 4 rows through GEMV path), GDP/conv state snapshots per verified position.
-2. Decode launch overhead: HIP graphs (~940 launches/token, ~3.7 ms idle measured earlier).
+1. Decode launch overhead: HIP graphs or fewer launches (~750 launches/token; ~4-5 ms idle per token/round).
+2. MTP: adaptive draft count from running acceptance; argmax kernel (136 us, one block); skip the host round
+   trip between Draft and Verify in greedy mode.
 3. Prefill: indexer passes for large T (candidate list after 2 radix passes: 5 -> 3 score passes; dominant at
    500K), tiled expert layout, GEMM tiles toward 35+ TFLOPS.
-4. Context default past 256K for 500K sessions; test 128K. Stage 6 rest (effort max, rollback, quality report),
-   stage 7 baselines, stage 10 service.
+4. Stage 6 rest (effort max, quality report), stage 7 baselines (0/4K/16K/32K/128K, 3 runs), stage 10 service.

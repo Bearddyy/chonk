@@ -343,7 +343,9 @@ class Runner final : public ext::HipTextModelRunner {
     auto& s = Get(state);
     Session& ss = *s.session;
     const int room = ss.capacity - ss.pos;
-    if (drafts_ == 0 || max_tokens < 2 || s.in_call || s.ended || room < 2)
+    // Speculation runs inside tool calls too (their arguments, e.g. written files, are much of an agent's output):
+    // verify rows get SelectNext's call framing (kEndCall / kNextCall carry EOS / [TOOL_CALLS]).
+    if (drafts_ == 0 || max_tokens < 2 || s.ended || room < 2)
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     const std::size_t vocab = static_cast<std::size_t>(engine_->Cfg().vocab);
     sampling::SamplerState work = sampler;
@@ -358,7 +360,7 @@ class Runner final : public ext::HipTextModelRunner {
     const auto t0 = first.token;
     step.selections.push_back(std::move(first));
     const int n = std::min<int>({drafts_, static_cast<int>(std::min<std::size_t>(max_tokens - 1, 64)), room - 1});
-    if (s.in_call || s.ended || n < 1) {
+    if (s.ended || n < 1) {
       sampler.CopyDrawStateFrom(work);
       Advance(state, t0);
       return step;
@@ -366,7 +368,7 @@ class Runner final : public ext::HipTextModelRunner {
     work.Accept(t0);
     const bool greedy = !work.config().uses_random_sampling() || work.ForcedToken().has_value();
     std::array<std::int32_t, Engine::kMaxVerify> cand{};
-    cand[0] = static_cast<std::int32_t>(t0);
+    cand[0] = static_cast<std::int32_t>(t0 == kNextCall ? ctl_.tool_calls : t0);  // the token the model runs
     // Copy drafts: when the last tokens repeat an earlier stretch of the context (PromptLookup's rules: 12
     // matching tokens, 24 for sampled requests, which copy only from their prompt; 5 where an accepted copy left
     // off), the tokens that followed it are proposed instead of the MTP head's.
@@ -415,19 +417,32 @@ class Runner final : public ext::HipTextModelRunner {
       const char* v = std::getenv("NEMOCHONK_MTP_CONF");
       return v ? std::strtof(v, nullptr) : kDefaultMtpConf;
     }();
-    const int m = copies ? copies : Engine::DraftsToVerify(probs.data(), n, conf);
+    int m = copies ? copies : Engine::DraftsToVerify(probs.data(), n, conf);
+    for (int k = 0; k < m; ++k)  // the framing stand-ins are never proposed (the target's selection decides them)
+      if (cand[k + 1] == kEndCall || cand[k + 1] == kNextCall) m = k;
     const int T = m + 1;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
     const double margin = HeadMargin(work);
     engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data(), margin);
     constexpr float kMasked = -std::numeric_limits<float>::infinity();
     int accepted = 0;
+    const bool in_call = s.in_call;  // constant in the loop: a call opening ends the step
+    std::array<std::pair<float, float>, Engine::kMaxVerify> saved{};  // rows' EOS / [TOOL_CALLS] logits
+    int framed = 0;  // rows given the call framing (restored below)
     for (int k = 0; k < m; ++k) {
       // Screened rows serve the sampler only while it needs no row below the margin (a grammar or forced token
       // may start mid-step): otherwise stop here, and the next selection reads the frontier's full logits.
       if (!std::isnan(margin) && !Serves(margin, work)) break;
       float* row = s.verify_logits.data() + k * vocab;
-      row[kEndCall] = row[kNextCall] = kMasked;  // not in a call (a call opening ends the step)
+      if (in_call) {  // as SelectNext
+        saved[k] = {row[ctl_.eos], row[ctl_.tool_calls]};
+        framed = k + 1;
+        row[kEndCall] = row[ctl_.eos];
+        row[kNextCall] = row[ctl_.tool_calls];
+        row[ctl_.eos] = row[ctl_.tool_calls] = kMasked;
+      } else {
+        row[kEndCall] = row[kNextCall] = kMasked;
+      }
       const std::span<const float> vr(row, vocab);
       const auto d = static_cast<TextRunnerToken>(cand[k + 1]);
       if (greedy) {
@@ -470,6 +485,11 @@ class Runner final : public ext::HipTextModelRunner {
       }
     }
     engine_->Commit(ss, accepted + 1);
+    if (accepted < framed) {  // SelectNext applies the framing to the raw row
+      float* row = s.verify_logits.data() + accepted * vocab;
+      row[ctl_.eos] = saved[accepted].first;
+      row[ctl_.tool_calls] = saved[accepted].second;
+    }
     std::copy_n(s.verify_logits.data() + accepted * vocab, vocab, s.logits.data());
     s.logits_ready = true;
     s.logits_margin = margin;

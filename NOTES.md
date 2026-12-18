@@ -317,6 +317,18 @@ Measured with `build/prof.sh hay65k.txt` (probe, 70,490-token prompt, rocprofv3 
 - Profile (build/prof_mtp.sh): verify T=4 is weight-bandwidth bound (experts read 4x: e1+e2 ~0.49 ms/layer vs
   0.16 at T=1); ~10% of decode wall time is GPU idle between launches (~750 launches/token).
 
+## Stage 7 baselines (2026-12-18, commit 5b9b419 build; `ref/bench_depth.py` via `build/baseline.sh`)
+Server, greedy, effort low, cache off, 256-token replies to a coding request after C++ source context (gufo src),
+3 runs, medians. Prefill includes the whole prompt; decode is the server's completion tok/s.
+| depth (prompt tokens) | prefill tok/s | decode MTP-3 | decode no MTP |
+|---|---|---|---|
+| 0 (60) | 278 | 45.9 | 34.6 |
+| 4K (4,128) | 1,375 | 46.0 | 33.7 |
+| 16K (15,933) | 1,381 | 45.0 | 33.5 |
+| 32K (31,862) | 1,331 | 44.2 | 33.1 |
+| 128K (132,201) | 1,125 | 42.7 | 32.0 |
+(no-MTP prefill: 274 / 1,370 / 1,385 / 1,342 / 1,131: the MTP row pass costs <1%.)
+
 ## Next step
 User priority: long-context agent/coding sessions (tests from ~69K, sessions up to 500K).
 1. Decode launch overhead: HIP graphs or fewer launches (~750 launches/token; ~4-5 ms idle per token/round).

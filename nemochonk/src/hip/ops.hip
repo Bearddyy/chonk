@@ -2466,7 +2466,7 @@ void GdpRecurrence(const GdpArgs& a, hipStream_t stream) {
     const char* e = std::getenv("NEMOCHONK_GDP_ROWS_FROM");  // tokens from which the two-step path is used
     return e ? std::atoi(e) : 16;
   }();
-  if (a.prep && a.T >= rows_from && !a.hist) {
+  if (a.prep && (a.T >= rows_from || a.rows_path) && !a.hist) {
     GdpPrepKernel<<<dim3(a.T, a.H), 128, 0, stream>>>(a);
     GdpRowsKernel<<<dim3(a.H, a.V / 8), 32, 0, stream>>>(a);
     LAUNCH_CHECK("GdpRecurrence");

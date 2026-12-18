@@ -631,7 +631,7 @@ void Engine::Forward(Session& s, const std::vector<std::int32_t>& tokens, std::v
 }
 
 void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* logits,
-                     const std::function<void(const BlockDump&)>& dump) {
+                     const std::function<void(const BlockDump&)>& dump, bool prompt) {
   if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
   if (tokens.empty()) throw std::invalid_argument("nemochonk: empty forward");
   if (s.pos + tokens.size() > static_cast<std::size_t>(s.capacity))
@@ -646,7 +646,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* lo
   for (std::size_t i = 0; i < tokens.size(); i += pass) {
     const int T = static_cast<int>(std::min<std::size_t>(pass, tokens.size() - i));
     const bool last = i + T == tokens.size();
-    Chunk(s, tokens.data() + i, T, last && logits ? 1 : 0, false, dump);
+    Chunk(s, tokens.data() + i, T, last && logits ? 1 : 0, false, prompt, dump);
     if (last) {
       Scratch* x = GetScratch(cfg_, s.capacity);
       const std::size_t row = static_cast<std::size_t>(cfg_.streams) * cfg_.dim;
@@ -689,7 +689,7 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
     const MtpW& t = m_->mtp;
     gpu::RmsNormRows(m_->emb, Dm, x->TOKM + k, 1, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
     gpu::RmsNormRows(k ? x->HM : x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
-    MtpPass(s, s.pos + k, 1, true);
+    MtpPass(s, s.pos + k, 1, true, false);
     if (pick) {
       Check(hipMemcpyAsync(host.data(), x->LOGITS, c.vocab * 4, hipMemcpyDeviceToHost, st), "draft");
       Check(hipStreamSynchronize(st), "draft");
@@ -715,7 +715,7 @@ void Engine::Verify(Session& s, std::span<const std::int32_t> tokens, float* log
   s.coherent = false;
   const int pos0 = s.pos;
   MtpFrontierHidden(s);
-  Chunk(s, tokens.data(), T, T, true, {});
+  Chunk(s, tokens.data(), T, T, true, false, {});
   s.pos = pos0;
   verify_pos_ = pos0;
   verify_rows_ = T;
@@ -808,7 +808,9 @@ struct PassOps {
   Scratch* x;
   hipStream_t st;
   int T;
+  bool prompt;  // prefill kernels at any T (see Engine::Forward)
 
+  // rows: a row count other than T, always on the decode kernels (the head's logit rows).
   void gemv(const Mat& m, const bf16* in, int ldx, void* out, int ldo, gpu::Epi epi, bool aq, int rows = 0) const {
     const int n = rows ? rows : T;
     gpu::GemvArgs g;
@@ -821,7 +823,7 @@ struct PassOps {
     g.epi = epi;
     g.act_quant = aq;
     g.xq = x->XQ;
-    if (n <= kGemvTokens) {
+    if (n <= kGemvTokens && (rows || !prompt)) {
       gpu::Gemv(g, st);
       return;
     }
@@ -842,7 +844,7 @@ struct PassOps {
   }
   void gemv_pair(const Mat& m1, void* out1, int ldo1, gpu::Epi e1, const Mat& m2, void* out2, int ldo2, gpu::Epi e2,
                  const bf16* in, int ldx) const {
-    if (T != 1) {
+    if (T != 1 || prompt) {
       gemv(m1, in, ldx, out1, ldo1, e1, false);
       gemv(m2, in, ldx, out2, ldo2, e2, false);
       return;
@@ -897,7 +899,7 @@ struct PassOps {
     ia.ties = x->ITIES;
     ia.words = x->iwords;
     ia.sel = x->ISEL;
-    ia.stored = x->ISCORES;
+    ia.stored = prompt ? nullptr : x->ISCORES;
     ia.stored_ld = static_cast<std::size_t>(s.capacity);
     gpu::IndexerTopK(ia, st);
     gpu::AttnRowsArgs ar{};
@@ -917,6 +919,7 @@ struct PassOps {
     ar.partial = x->APART;
     ar.out = x->AO;
     ar.ldo = qd;
+    if (prompt) ar.path = 2;
     gpu::AttentionRows(ar, st);
     gemv(w.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
   }
@@ -926,7 +929,7 @@ struct PassOps {
     const int Dm = c.dim;
     gemv_pair(w.gate, x->LG, c.n_experts, gpu::Epi::kF32, w.down, x->Z, c.latent, gpu::Epi::kBf16, x->R, Dm);
     gpu::Router(x->LG, T, c.n_experts, w.bias, c.top_k, c.routed_scale, x->IDS, x->WTS, st);
-    if (T <= kGemvTokens) {
+    if (T <= kGemvTokens && !prompt) {
       gpu::GemvArgs g;
       g.m = w.e1;
       g.x = x->Z;
@@ -983,10 +986,10 @@ struct PassOps {
 };
 }  // namespace
 
-void Engine::MtpPass(Session& s, int pos0, int T, bool full) {
+void Engine::MtpPass(Session& s, int pos0, int T, bool full, bool prompt) {
   const Config& c = cfg_;
   Scratch* x = GetScratch(c, s.capacity);
-  const PassOps ops{c, x, stream_, T};
+  const PassOps ops{c, x, stream_, T, prompt};
   const MtpW& t = m_->mtp;
   const int Dm = c.dim;
   ops.gemv(t.linear, x->CAT, 2 * Dm, x->MS, Dm, gpu::Epi::kBf16, true);
@@ -1015,12 +1018,12 @@ void Engine::MtpPass(Session& s, int pos0, int T, bool full) {
   ops.gemv(m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
 }
 
-void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify,
+void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify, bool prompt,
                    const std::function<void(const BlockDump&)>& dump) {
   const Config& c = cfg_;
   Scratch* x = GetScratch(c, s.capacity);
   hipStream_t st = stream_;
-  const PassOps ops{c, x, st, T};
+  const PassOps ops{c, x, st, T, prompt};
   const int Dm = c.dim, NS = c.streams;
   const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
   const int P = C + c.gdp_heads * c.gdp_v;
@@ -1064,6 +1067,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
                       x->O,       T,           c.gdp_heads, c.gdp_k,    c.gdp_v,    c.gdp_updates,
                       1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
       ga.prep = x->GPREP;
+      ga.rows_path = prompt;
       if (verify)
         ga.hist = x->GHIST +
                   static_cast<std::size_t>(slot) * (kMaxVerify - 1) * c.gdp_heads * c.gdp_v * c.gdp_k;
@@ -1127,7 +1131,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
       gpu::RmsNormRows(x->HF, Dm, nullptr, T - 1, Dm, t.norm_h, c.norm_eps, x->CAT + 3 * Dm, 2 * Dm, st);
     Check(hipMemcpyAsync(x->HP, x->HF + static_cast<std::size_t>(T - 1) * Dm, Dm * 2, hipMemcpyDeviceToDevice, st),
           "mtp");
-    MtpPass(s, pos0, T, false);
+    MtpPass(s, pos0, T, false, prompt);
   }
   s.pos += T;
 }

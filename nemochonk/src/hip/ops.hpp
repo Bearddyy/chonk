@@ -152,6 +152,7 @@ struct GdpArgs {
   float q_scale;
   void* prep = nullptr;  // optional [T][H] kGdpPrepBytes scratch: enables the parallel prefill path
   float* hist = nullptr;  // optional [T - 1][H][V][K]: the state after each token but the last (verify rollback)
+  bool rows_path = false;  // with prep: the two-step path at any T (prompt passes: results independent of T)
 };
 inline constexpr std::size_t kGdpPrepBytes = 1296;  // per token and head (K = 128, U = 3)
 void GdpRecurrence(const GdpArgs& a, hipStream_t stream);

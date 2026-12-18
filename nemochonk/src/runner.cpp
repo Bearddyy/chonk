@@ -230,7 +230,7 @@ class Runner final : public ext::HipTextModelRunner {
     if (!count) throw std::invalid_argument("nemochonk prefill budget must be positive");
     const bool last = offset + count == prompt.size();
     const std::vector<std::int32_t> ids(prompt.begin() + offset, prompt.begin() + offset + count);
-    engine_->Forward(*s.session, std::span<const std::int32_t>(ids), last ? s.logits.data() : nullptr);
+    engine_->Prefill(*s.session, std::span<const std::int32_t>(ids), last ? s.logits.data() : nullptr);
     s.logits_ready = last;
     return {count, last};
   }

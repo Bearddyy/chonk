@@ -24,7 +24,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string dir = argv[1], dump_dir, logits_file, teacher_file;
-  int mtp = 0;  // greedy speculative decode with this many MTP drafts per step
+  int mtp = 0;
+  std::size_t first_chunk = 0;  // prefill this many tokens first, then the rest in --prefill-chunk pieces  // greedy speculative decode with this many MTP drafts per step
   std::vector<std::int32_t> tokens;
   int gen = 0, ctx = 8192;
   std::size_t prefill_chunk = 8;
@@ -74,6 +75,8 @@ int main(int argc, char** argv) {
       opt.gdp_bf16 = true;
     } else if (a == "--mtp") {
       mtp = std::stoi(next());
+    } else if (a == "--first-chunk") {
+      first_chunk = std::stoul(next());
     } else if (a == "--no-mtp") {
       opt.mtp = false;
     } else if (a == "--head-bf16") {
@@ -118,11 +121,14 @@ int main(int argc, char** argv) {
     std::vector<std::int32_t> out;
     auto t0 = std::chrono::steady_clock::now();
     // Prefill in chunks (default 8, the GEMV path; larger chunks run the prefill GEMMs).
-    for (std::size_t i = 0; i < tokens.size(); i += prefill_chunk) {
-      std::vector<std::int32_t> chunk(tokens.begin() + i,
-                                      tokens.begin() + std::min(tokens.size(), i + prefill_chunk));
+    for (std::size_t i = 0; i < tokens.size();) {
+      const std::size_t len = i == 0 && first_chunk ? first_chunk : prefill_chunk;
+      std::vector<std::int32_t> chunk(tokens.begin() + i, tokens.begin() + std::min(tokens.size(), i + len));
       pos = static_cast<int>(i);
-      e.Forward(*s, chunk, i + prefill_chunk >= tokens.size() ? &logits : nullptr, dumper);
+      if (i + len >= tokens.size()) logits.resize(e.Cfg().vocab);
+      e.Forward(*s, std::span<const std::int32_t>(chunk), i + len >= tokens.size() ? logits.data() : nullptr, dumper,
+                !dump_dir.empty() ? false : true);
+      i += len;
     }
     auto t1 = std::chrono::steady_clock::now();
     const double pf = std::chrono::duration<double>(t1 - t0).count();

@@ -88,9 +88,11 @@ class Engine {
   // the last token (vocab floats, host). With dump, calls it after every block of every chunk.
   void Forward(Session& s, const std::vector<std::int32_t>& tokens, std::vector<float>* logits,
                const std::function<void(const BlockDump&)>& dump = {});
-  // Same, from a span; logits (vocab floats, host) may be null. Synchronises before returning.
+  // Same, from a span; logits (vocab floats, host) may be null. Synchronises before returning. prompt: run the
+  // prefill kernels at every pass size, so a prompt's state does not depend on where it is split (cache restores).
   void Forward(Session& s, std::span<const std::int32_t> tokens, float* logits,
-               const std::function<void(const BlockDump&)>& dump = {});
+               const std::function<void(const BlockDump&)>& dump = {}, bool prompt = false);
+  void Prefill(Session& s, std::span<const std::int32_t> tokens, float* logits) { Forward(s, tokens, logits, {}, true); }
   // Logits of the token at the frontier (pos - 1), from the saved residual streams.
   void ReadLogits(Session& s, float* logits);
   void Reset(Session& s);
@@ -117,11 +119,11 @@ class Engine {
 
  private:
   // logit_rows: 0, 1 (the last row) or T (every row). verify keeps per-token GDP state for Commit.
-  void Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify,
+  void Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify, bool prompt,
              const std::function<void(const BlockDump&)>& dump);
   // The MTP layer over T rows at pos0 whose input rows the caller has put in scratch. full: through the head
   // (logits of the last row, its hidden state); else only the rows' keys.
-  void MtpPass(Session& s, int pos0, int T, bool full);
+  void MtpPass(Session& s, int pos0, int T, bool full, bool prompt);
   void MtpFrontierHidden(Session& s);
   Config cfg_;
   bool mtp_ = false;

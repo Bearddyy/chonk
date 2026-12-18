@@ -27,6 +27,7 @@ struct Mat {
   const void* s = nullptr;
   int experts = 0;
   std::size_t w_stride = 0, s_stride = 0;  // bytes between experts
+  int tile = 0;  // 0: row-major [n][k]; else column tile width of the tiled expert layout (see TileGemmKernel)
 };
 
 enum class Epi : std::uint8_t {
@@ -207,7 +208,12 @@ struct IdxArgs {
   int words;                    // >= ceil((pos0 + T) / 32)
   std::int32_t* sel;            // [T][topk]
   float* debug_scores = nullptr;  // tests: write scores [T][pos0 + T] instead of selecting
+  // Optional [T][stored_ld] scratch (stored_ld >= pos0 + T): for T <= kIdxStoredRows the scores are computed once
+  // and the radix passes read them instead of recomputing them from the keys.
+  float* stored = nullptr;
+  std::size_t stored_ld = 0;
 };
+inline constexpr int kIdxStoredRows = 64;
 void IndexerTopK(const IdxArgs& a, hipStream_t stream);
 
 inline constexpr int kMaxAttnChunks = 16;  // topk <= 16 * 128

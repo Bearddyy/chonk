@@ -153,6 +153,10 @@ int main(int argc, char** argv) {
     std::int32_t* sel;
     Check(hipMalloc(&sel, static_cast<std::size_t>(T) * topk * 4), "m");
     gpu::IdxArgs ia{dq, dq16, dw, dc, dks, T, pos0, topk, hist, pre, need, ab, ti, words, sel};
+    if (std::getenv("IDX_STORED")) {  // stored-score path
+      Check(hipMalloc(&ia.stored, static_cast<std::size_t>(T) * (pos0 + T) * 4), "m");
+      ia.stored_ld = static_cast<std::size_t>(pos0 + T);
+    }
     gpu::IndexerTopK(ia, st);
     Check(hipStreamSynchronize(st), "sync");
     hipEvent_t e0, e1;
@@ -340,8 +344,35 @@ int main(int argc, char** argv) {
       }
       g.out = o1;
       gpu::GemmReference(g, st);
+      void *dwt = nullptr, *dst2 = nullptr;
+      if (c.experts && std::getenv("TILED")) {
+        // [e][n][k] rows -> [e][n/256][groups][256][gb] ; scales [e][n][groups] -> [e][n/256][groups][256]
+        const int BC = 256, groups = c.k / 32;
+        const std::size_t gb = RowBytes(c.fmt, 32), rb = RowBytes(c.fmt, c.k);
+        std::vector<std::uint8_t> tw(hw.size()), ts(hs.size());
+        for (int e = 0; e < c.experts; ++e)
+          for (int col = 0; col < c.n; ++col)
+            for (int g2 = 0; g2 < groups; ++g2) {
+              const std::size_t src = (static_cast<std::size_t>(e) * c.n + col) * rb + g2 * gb;
+              const std::size_t dst = static_cast<std::size_t>(e) * c.n * rb +
+                                      ((static_cast<std::size_t>(col / BC) * groups + g2) * BC + col % BC) * gb;
+              std::memcpy(&tw[dst], &hw[src], gb);
+              ts[static_cast<std::size_t>(e) * c.n * groups + (static_cast<std::size_t>(col / BC) * groups + g2) * BC +
+                 col % BC] = hs[(static_cast<std::size_t>(e) * c.n + col) * groups + g2];
+            }
+        Check(hipMalloc(&dwt, tw.size()), "malloc");
+        Check(hipMemcpy(dwt, tw.data(), tw.size(), hipMemcpyHostToDevice), "copy");
+        Check(hipMalloc(&dst2, ts.size()), "malloc");
+        Check(hipMemcpy(dst2, ts.data(), ts.size(), hipMemcpyHostToDevice), "copy");
+      }
+      auto newcall = [&]() {
+        if (!dwt) return gpu::Gemm(g, st);
+        gpu::GemmArgs gt = g;
+        gt.m.w = dwt, gt.m.s = dst2, gt.m.tile = 256;
+        gpu::Gemm(gt, st);
+      };
       g.out = o2;
-      gpu::Gemm(g, st);
+      newcall();
       Check(hipStreamSynchronize(st), "sync");
       std::vector<float> r(static_cast<std::size_t>(slots) * c.n), q(r.size());
       Check(hipMemcpy(r.data(), o1, r.size() * 4, hipMemcpyDeviceToHost), "copy");
@@ -356,10 +387,10 @@ int main(int argc, char** argv) {
         Check(hipEventCreate(&ea), "event");
         Check(hipEventCreate(&eb), "event");
         g.out = ref ? o1 : o2;
-        ref ? gpu::GemmReference(g, st) : gpu::Gemm(g, st);
+        ref ? gpu::GemmReference(g, st) : newcall();
         Check(hipEventRecord(ea, st), "record");
         const int it = std::max(3, iters / 5);
-        for (int i = 0; i < it; ++i) ref ? gpu::GemmReference(g, st) : gpu::Gemm(g, st);
+        for (int i = 0; i < it; ++i) ref ? gpu::GemmReference(g, st) : newcall();
         Check(hipEventRecord(eb, st), "record");
         Check(hipEventSynchronize(eb), "sync");
         float ms = 0;
@@ -369,6 +400,7 @@ int main(int argc, char** argv) {
       const double tr = time(true), tn = time(false);
       const double flop = 2.0 * slots * c.n * c.k;
       std::printf("%-16s %10.3g %9.3f %9.3f %8.2f %8.2f\n", c.name, md / mr, tr, tn, flop / tr / 1e9, flop / tn / 1e9);
+      if (dwt) Check(hipFree(dwt), "free"), Check(hipFree(dst2), "free");
       for (void* p : {static_cast<void*>(dw), ds, static_cast<void*>(dx), static_cast<void*>(o1),
                       static_cast<void*>(o2), static_cast<void*>(dids), static_cast<void*>(dorder),
                       static_cast<void*>(dnw), static_cast<void*>(dwork)})

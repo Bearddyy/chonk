@@ -513,6 +513,7 @@ struct Scratch {
   std::uint16_t* Q16;
   float* APART;
   void* GPREP;  // GDP per-token prep records
+  float* ISCORES;  // [kIdxStoredRows][capacity] indexer scores for few-row passes
   int capacity = 0;
 };
 
@@ -569,6 +570,7 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->Q16 = static_cast<std::uint16_t*>(s->mem.Get(T * c.idx_heads * c.idx_dim * 2));
   s->APART = f(T * c.n_heads * gpu::kMaxAttnChunks * (c.head_dim + 2));
   s->GPREP = s->mem.Get(T * c.gdp_heads * gpu::kGdpPrepBytes);
+  s->ISCORES = f(static_cast<std::size_t>(gpu::kIdxStoredRows) * capacity);
   return s.get();
 }
 }  // namespace
@@ -791,6 +793,8 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       ia.ties = x->ITIES;
       ia.words = x->iwords;
       ia.sel = x->ISEL;
+      ia.stored = x->ISCORES;
+      ia.stored_ld = static_cast<std::size_t>(s.capacity);
       gpu::IndexerTopK(ia, st);
       gpu::AttnRowsArgs ar{};
       ar.q = x->QKV;

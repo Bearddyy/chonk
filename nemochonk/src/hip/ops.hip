@@ -796,9 +796,10 @@ __device__ __forceinline__ void LdsBarrier() {
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 template <Fmt F, int VPT>
-__device__ __forceinline__ void TileLoadB(TileRaw<F, VPT>& r, const char* wrow, const char* scol, int g, bool lead) {
+__device__ __forceinline__ void TileLoadB(TileRaw<F, VPT>& r, const char* wrow, const char* scol, int g,
+                                          std::size_t wgs, std::size_t sgs) {
   constexpr int W = TileRaw<F, VPT>::kWords;
-  const char* p = wrow + static_cast<std::size_t>(g) * kRawWordsPer32<F> * 4;
+  const char* p = wrow + static_cast<std::size_t>(g) * wgs;
   if constexpr (W >= 4) {
 #pragma unroll
     for (int i = 0; i < W / 4; ++i) {
@@ -811,9 +812,8 @@ __device__ __forceinline__ void TileLoadB(TileRaw<F, VPT>& r, const char* wrow, 
   } else {
     r.w[0] = *reinterpret_cast<const std::uint32_t*>(p);
   }
-  (void)lead;
-  if constexpr (F == Fmt::kQ8) r.s = reinterpret_cast<const std::uint16_t*>(scol)[g];
-  else if constexpr (F != Fmt::kBf16) r.s = static_cast<std::uint8_t>(scol[g]);
+  if constexpr (F == Fmt::kQ8) r.s = reinterpret_cast<const std::uint16_t*>(scol)[g * sgs];
+  else if constexpr (F != Fmt::kBf16) r.s = static_cast<std::uint8_t>(scol[g * sgs]);
 }
 template <Fmt F, int VPT>
 __device__ __forceinline__ float TileScale(const TileRaw<F, VPT>& r) {
@@ -849,7 +849,9 @@ __device__ __forceinline__ void TileStoreB(const TileRaw<F, VPT>& r, std::uint16
 
 // Block tile BR = RW*WT*16 rows x BC = CW*WN*16 columns; waves in an RW x CW grid. P = groups prefetched ahead.
 // ColFast (experts): blockIdx.x = column tile, blockIdx.y = work item; else the reverse.
-template <Fmt F, int RW, int CW, int WT, int WN, int P, bool Expert, bool ColFast = false>
+// Tiled (experts): weights stored per expert as [n / BC][groups][BC][bytes of 32 values], scales as
+// [n / BC][groups][BC], so a block's per-group weight read is one contiguous run.
+template <Fmt F, int RW, int CW, int WT, int WN, int P, bool Expert, bool ColFast = false, bool Tiled = false>
 __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
   constexpr int NT = RW * CW * 32, BR = RW * WT * 16, BC = CW * WN * 16;
   constexpr int ACH = (BR * 4 + NT - 1) / NT;  // 16-byte A chunks per thread per group
@@ -911,8 +913,19 @@ __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
   const int bcol = tid * VPT / 32, bk = tid * VPT % 32;
   const bool lead = bk == 0;
   const int gcol = min(c0 + bcol, n - 1);
-  const char* wrow = wb + static_cast<std::size_t>(gcol) * (k * kRawWordsPer32<F> / 8) + bk * kRawWordsPer32<F> / 8;
-  const char* scol = sb + static_cast<std::size_t>(gcol) * groups * (F == Fmt::kQ8 ? 2 : 1);
+  constexpr int kGB = kRawWordsPer32<F> * 4, kSB = F == Fmt::kQ8 ? 2 : 1;  // bytes per group: weights, scale
+  const char* wrow;
+  const char* scol;
+  std::size_t wgs, sgs;  // group strides
+  if constexpr (Tiled) {
+    wrow = wb + static_cast<std::size_t>(ctile) * groups * BC * kGB + bcol * kGB + bk * kGB / 32;
+    scol = sb + static_cast<std::size_t>(ctile) * groups * BC * kSB + bcol * kSB;
+    wgs = static_cast<std::size_t>(BC) * kGB, sgs = static_cast<std::size_t>(BC);
+  } else {
+    wrow = wb + static_cast<std::size_t>(gcol) * (k * kRawWordsPer32<F> / 8) + bk * kRawWordsPer32<F> / 8;
+    scol = sb + static_cast<std::size_t>(gcol) * groups * kSB;
+    wgs = kGB, sgs = 1;
+  }
 
   U32x4 ar[P][ACH];
   TileRaw<F, VPT> br[P];
@@ -920,7 +933,7 @@ __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
   for (int p = 0; p < P; ++p) {  // the host guarantees groups % P == 0
 #pragma unroll
     for (int i = 0; i < ACH; ++i) ar[p][i] = *reinterpret_cast<const U32x4*>(a.x + aoff[i] + p * 32);
-    TileLoadB<F, VPT>(br[p], wrow, scol, p, lead);
+    TileLoadB<F, VPT>(br[p], wrow, scol, p, wgs, sgs);
   }
 
   Acc acc[WT][WN];
@@ -948,7 +961,7 @@ __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
       const int gn = min(g + P, groups - 1);
 #pragma unroll
       for (int i = 0; i < ACH; ++i) ar[p][i] = *reinterpret_cast<const U32x4*>(a.x + aoff[i] + gn * 32);
-      TileLoadB<F, VPT>(br[p], wrow, scol, gn, lead);
+      TileLoadB<F, VPT>(br[p], wrow, scol, gn, wgs, sgs);
       LdsBarrier();
       if (live > 0) {
         Acc part[WT][WN];
@@ -1018,7 +1031,11 @@ void TileGemmP(const GemmArgs& a, hipStream_t stream) {
     constexpr int RW = 1, CW = 8, WT = kExpertTile / 16, WN = 2;
     const int tiles = (a.m.n + CW * WN * 16 - 1) / (CW * WN * 16);
     static const char* order_env = std::getenv("NEMOCHONK_EXPERT_ORDER");  // 0: work items fastest (A/B)
-    if (!(order_env && *order_env == '0'))
+    if (a.m.tile == CW * WN * 16)
+      TileGemmKernel<F, RW, CW, WT, WN, P, true, true, true><<<dim3(tiles, a.max_work), RW * CW * 32, 0, stream>>>(a);
+    else if (a.m.tile)
+      throw std::invalid_argument("Gemm: unsupported weight tile");
+    else if (!(order_env && *order_env == '0'))
       TileGemmKernel<F, RW, CW, WT, WN, P, true, true><<<dim3(tiles, a.max_work), RW * CW * 32, 0, stream>>>(a);
     else
       TileGemmKernel<F, RW, CW, WT, WN, P, true><<<dim3(a.max_work, tiles), RW * CW * 32, 0, stream>>>(a);
@@ -1813,7 +1830,8 @@ __global__ __launch_bounds__(128) void IdxPassKernel(IdxArgs a) {
         if (h != 0 || t >= a.T || n > a.pos0 + t || a.pos0 + t + 1 <= a.topk) continue;
         const std::uint32_t key = OrderKey(v);
         if constexpr (M == IdxMode::kScores) {
-          a.debug_scores[static_cast<std::size_t>(t) * (a.pos0 + a.T) + n] = v;
+          if (a.debug_scores) a.debug_scores[static_cast<std::size_t>(t) * (a.pos0 + a.T) + n] = v;
+          else a.stored[static_cast<std::size_t>(t) * a.stored_ld + n] = v;
         } else if constexpr (M == IdxMode::kEmit) {
           const std::uint32_t thr = a.prefix[t];
           std::uint32_t* m = nullptr;
@@ -1837,6 +1855,39 @@ __global__ __launch_bounds__(128) void IdxPassKernel(IdxArgs a) {
       std::uint32_t* g = a.hist + static_cast<std::size_t>(t) * 256 + b;
       if (v & 0xFFFFu) atomicAdd(g, v & 0xFFFFu);
       if (v >> 16) atomicAdd(g + 1, v >> 16);
+    }
+  }
+}
+
+// Stored-score selection (few rows): the same radix passes over scores written once by IdxPassKernel<kScores>.
+// Block = (1024 keys, row). D < 4: histogram of digit D of keys matching the row's prefix. D == 4: emit masks.
+constexpr int kIdxScoreChunk = 1024;
+template <int D>
+__global__ __launch_bounds__(256) void IdxScorePassKernel(IdxArgs a) {
+  __shared__ std::uint32_t hist[256];
+  const int t = blockIdx.y, n0 = blockIdx.x * kIdxScoreChunk, ctx = a.pos0 + t + 1;
+  if (ctx <= a.topk || n0 >= ctx) return;
+  const float* sc = a.stored + static_cast<std::size_t>(t) * a.stored_ld;
+  const int n1 = min(n0 + kIdxScoreChunk, ctx);
+  if constexpr (D < 4) {
+    hist[threadIdx.x] = 0;
+    __syncthreads();
+    constexpr int shift = 24 - 8 * D;
+    const std::uint32_t pre = D > 0 ? a.prefix[t] : 0u;
+    for (int n = n0 + threadIdx.x; n < n1; n += 256) {
+      const std::uint32_t key = OrderKey(sc[n]);
+      if (D > 0 && (key >> (shift + 8)) != pre) continue;
+      atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+    }
+    __syncthreads();
+    const std::uint32_t v = hist[threadIdx.x];
+    if (v) atomicAdd(a.hist + static_cast<std::size_t>(t) * 256 + threadIdx.x, v);
+  } else {
+    const std::uint32_t thr = a.prefix[t];
+    for (int n = n0 + threadIdx.x; n < n1; n += 256) {
+      const std::uint32_t key = OrderKey(sc[n]);
+      std::uint32_t* m = key > thr ? a.above : key == thr ? a.ties : nullptr;
+      if (m) atomicOr(m + static_cast<std::size_t>(t) * a.words + (n >> 5), 1u << (n & 31));
     }
   }
 }
@@ -2457,6 +2508,26 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
     return;
   }
   const int sel_blocks = (a.T + 7) / 8;
+  static const int stored_max = [] {
+    const char* e = std::getenv("NEMOCHONK_IDX_STORED");  // max rows for the stored-score path (0: never)
+    return e ? std::atoi(e) : kIdxStoredRows;
+  }();
+  if (a.stored && a.T <= std::min(stored_max, kIdxStoredRows)) {
+    IdxPassKernel<IdxMode::kScores><<<grid, 128, 0, stream>>>(a);
+    const dim3 sg((a.pos0 + a.T + kIdxScoreChunk - 1) / kIdxScoreChunk, a.T);
+    IdxScorePassKernel<0><<<sg, 256, 0, stream>>>(a);
+    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 0);
+    IdxScorePassKernel<1><<<sg, 256, 0, stream>>>(a);
+    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 1);
+    IdxScorePassKernel<2><<<sg, 256, 0, stream>>>(a);
+    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 2);
+    IdxScorePassKernel<3><<<sg, 256, 0, stream>>>(a);
+    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 3);
+    IdxScorePassKernel<4><<<sg, 256, 0, stream>>>(a);
+    IdxCompactKernel<<<a.T, 256, 0, stream>>>(a);
+    LAUNCH_CHECK("IndexerTopK");
+    return;
+  }
   IdxPassKernel<IdxMode::kHist0><<<grid, 128, 0, stream>>>(a);
   IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 0);
   IdxPassKernel<IdxMode::kHist1><<<grid, 128, 0, stream>>>(a);

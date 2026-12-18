@@ -217,9 +217,40 @@ Q8_0 is as close to the reference as our BF16 path; the floor comes from MXFP8 a
 difference. **Decision: Q8_0 GDP + head stays the default** (the brief's "other large matrices 8-bit"; decode
 23.4 vs 18.9 tok/s). BF16 stays available (`NEMOCHONK_BF16=1`, probe --gdp-bf16 --head-bf16) for reference checks.
 
+## Decode GEMV + fusion (2026-12-18, commits 07b452d, 81f4452, 17c5d2e)
+- GEMV rewrite: act-quant once into scratch (`GemvArgs::xq`), raw weight loads in flight, R rows/wave,
+  U groups in flight, S waves/row (split-K for few long rows). Old kernel kept: `NEMOCHONK_GEMV_REF=1`.
+  Bench `nemochonk_gemv_bench` (bit-exact vs reference except split-K rel 1e-7), GB/s ref -> new:
+  dense w2 131->228, shared w2 90->209, expert e1 102->219, e2 124->202, DSA qkv 158->210, head/qkvz 232/228 (cap).
+- WideStep = residual write + next block's reads in one launch (FFN input quantised in-step), GemvPair for
+  qkvz+db and gate+down. Decode Q8 (24-tok primes, 128 gen): 23.4 -> 31.2 -> 33.4 tok/s.
+- **Lesson:** HIP `__fadd_rn/__fmul_rn` are inline and still get FMA-contracted. WideStep vs WideWrite differed
+  in contraction order and flipped a near-tie (BF16 primes token 2). Any kernel that must match another
+  bit-for-bit uses `#pragma clang fp contract(off)` + plain arithmetic. Same bug later in the indexer emit pass.
+
+## Batched DSA (2026-12-18, commit 8443d41)
+- `IndexerTopK`: WMMA f16 scores (128 keys x 16 tokens per block, q16 copy of the E4M3 query), radix top-k:
+  4 histogram passes (8 bits each) + select, then emit + compact (sorted ascending, ties to lowest index).
+  `nemochonk_gemv_bench --idx T pos0` checks vs scalar IndexerScores: 0 wrong picks. 0.23 ms (T=40, 6K),
+  7.24 ms (T=1024, 20K), 0.48 ms (T=1, 65K) per layer call.
+- `AttentionRows`: all T rows in one launch, 16 chunks per row, K/V FP8 decode shared by all 16 heads.
+- Probe (Q8): 3K prefill 377 -> 495 tok/s; 16.9K 279 -> 508; 70.5K 125 -> 492 (143 s). Decode 16.9K
+  17.9 -> 31.3, 70.5K 15.8 -> 28.6 tok/s.
+- Server needles (Q8, default): 16.9K depths 0.1/0.5/0.9 3/3 (prefill 487-489, decode 32.6), 69.4K depth 0.5
+  1/1 (prefill 464, decode 29.8). BF16 primes 24/24.
+- Linked-list chat check (default sampling, no effort): 414 reasoning + 221 content tokens at 34 tok/s;
+  terse reasoning, correct clean answer (build/linkedlist.txt).
+
+## Reference port (boomskats/gufochonk, ext/refs/gufochonk, read only; uses ggml so not adoptable)
+At 30.6K: prefill 597 tok/s, decode 26.4 (trunk) / 41.4 (MTP-3, 57% accept). Ideas for our MTP: KV-only MTP
+prefill, GDP rollback snapshots written by the recurrence kernel at token boundaries, one graph per verify length.
+
+## 16K prefill profile before batched DSA (56 s): expert GEMM FP4 13.2 s (13.9 ms/call, ~4.6 TFLOPS),
+attention 11.9, indexer 9.6, Q8 GEMM 6.9, FP8 GEMM 5.8, top-k 3.3, GDP recurrence 2.2.
+
 ## Next step
-1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from
-   amplification); quality metric (KL over positions) for Q8_0 vs BF16 GDP/head.
-2. Stage 6 rest: cache continuation/rollback/concurrency checks (-j 2), needles 1K/4K (16K/64K need real prefill),
-   effort max, quality report.
-3. Real prefill (GEMM, grouped experts, chunked GDP) before the 16K/64K needle tests.
+User priority: long-context agent/coding sessions (tests from ~69K, sessions up to 500K).
+1. Prefill: expert GEMM (4.6 TFLOPS -> 25+), Q8/FP8 GEMMs, GDP recurrence split across blocks. Re-profile first.
+2. Decode at depth: launch overhead (HIP graphs), MALL prefetch side stream, indexer at 500K.
+3. Context default past 256K for 500K sessions; test 128K.
+4. MTP (stage 9). 5. Stage 6 rest (effort max, rollback, quality report), stage 7 baselines, stage 10 service.

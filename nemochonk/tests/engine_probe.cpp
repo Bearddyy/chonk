@@ -19,6 +19,7 @@
 
 #include "engine.hpp"
 #include "tekken.hpp"
+#include "vision_prep.hpp"
 
 using namespace nemochonk;
 
@@ -33,6 +34,8 @@ int main(int argc, char** argv) {
   double screen = std::numeric_limits<double>::quiet_NaN();  // --screen MARGIN: exact LM-head screening in verify  // with --mtp: copy up to this many tokens from earlier context (prompt lookup) instead of drafting
   std::size_t first_chunk = 0;  // prefill this many tokens first, then the rest in --prefill-chunk pieces  // greedy speculative decode with this many MTP drafts per step
   std::vector<std::int32_t> tokens;
+  // --vision DIR: encode DIR/pixels.f32 ([3][H][W], size in DIR/size.txt "W H") and write DIR/gpu_embeds.bf16.
+  std::string vision_dir;
   int gen = 0, ctx = 8192;
   std::size_t prefill_chunk = 8;
   LoadOptions opt;
@@ -91,6 +94,20 @@ int main(int argc, char** argv) {
       opt.mtp = false;
     } else if (a == "--head-bf16") {
       opt.head_bf16 = true;
+    } else if (a == "--prep-image") {
+      // --prep-image FILE DIR: preprocess like mistral-common, write DIR/pixels.f32, DIR/size.txt, exit.
+      const std::string file = next(), out = next();
+      std::ifstream f(file, std::ios::binary);
+      const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      const auto p = nemochonk::PrepareImage(bytes, nemochonk::ImageGeometry{});
+      std::ofstream(out + "/size.txt") << p.width << " " << p.height << "\n";
+      std::ofstream(out + "/pixels.f32", std::ios::binary)
+          .write(reinterpret_cast<const char*>(p.pixels.data()), p.pixels.size() * 4);
+      std::printf("prep %s: %dx%d cells %dx%d tokens %d\n", file.c_str(), p.width, p.height, p.cols, p.rows,
+                  p.TokenCount());
+      return 0;
+    } else if (a == "--vision") {
+      vision_dir = next();
     } else {
       std::fprintf(stderr, "unknown argument %s\n", a.c_str());
       return 2;
@@ -98,6 +115,22 @@ int main(int argc, char** argv) {
   }
   try {
     Engine e(dir, opt);
+    if (!vision_dir.empty()) {
+      int w = 0, h = 0;
+      std::ifstream(vision_dir + "/size.txt") >> w >> h;
+      std::vector<float> px(static_cast<std::size_t>(3) * w * h);
+      std::ifstream(vision_dir + "/pixels.f32", std::ios::binary).read(reinterpret_cast<char*>(px.data()), px.size() * 4);
+      std::vector<std::uint16_t> rows;
+      for (int rep = 0; rep < 3; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        rows = e.EncodeImage(px.data(), w, h);
+        std::fprintf(stderr, "vision %dx%d: %zu rows in %.1f ms\n", w, h, rows.size() / e.Cfg().dim,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      }
+      std::ofstream(vision_dir + "/gpu_embeds.bf16", std::ios::binary)
+          .write(reinterpret_cast<const char*>(rows.data()), rows.size() * 2);
+      if (tokens.empty()) return 0;
+    }
     auto s = e.NewSession(ctx);
     if (!teacher_file.empty()) {
       // Teacher forcing on the decode path: the f16 logits after every token, [tokens][vocab].

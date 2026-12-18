@@ -46,6 +46,10 @@ struct Config {
   // MTP
   int mtp_depth = 0;
   bool mtp_fp8_kv = false;
+  // Pixtral vision encoder (vision_encoder in params.json; vision_layers 0 when absent)
+  int vision_dim = 0, vision_layers = 0, vision_heads = 0, vision_hidden = 0, patch = 0, merge = 0;
+  int max_image = 0, image_token = 0, image_break = 0, image_end = 0;
+  float vision_theta = 0;
 
   std::string pattern;
   std::vector<Block> blocks;

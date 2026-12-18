@@ -8,6 +8,7 @@ gufo_extension_target(
     src/tekken.cpp
     src/chat_format.cpp
     src/checkpoint.cpp
+    src/vision_prep.cpp
     src/probe.cpp
     src/tool_dialect.cpp
     src/extension.cpp
@@ -35,7 +36,7 @@ gufo_extension_target(
 )
 
 if(TARGET gufo_nemochonk_hip)
-  gufo_extension_hip_sources(gufo_nemochonk_hip SOURCES src/hip/ops.hip)
+  gufo_extension_hip_sources(gufo_nemochonk_hip SOURCES src/hip/ops.hip src/hip/vision.hip)
   target_compile_options(gufo_nemochonk_hip PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
     $<$<COMPILE_LANGUAGE:HIP>:-O3>

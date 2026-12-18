@@ -26,6 +26,7 @@ struct LoadOptions {
   bool head_bf16 = false;   // keep the LM head in BF16
   std::string cache_dir;    // converted-weight cache; empty disables it
   bool mtp = true;          // load the MTP head and keep its rows (speculative decoding)
+  bool vision = true;       // load the Pixtral vision encoder when the checkpoint has one (NEMOCHONK_VISION=0: no)
   bool verbose = true;
 };
 
@@ -81,6 +82,14 @@ struct Session {
   DeviceAlloc mem;
 };
 
+// Input rows that replace the token embeddings at positions pos .. pos + count - 1 (an image's [IMG] run):
+// host bf16 [count][dim], from Engine::EncodeImage.
+struct ImageRun {
+  int pos = 0;
+  int count = 0;
+  const std::uint16_t* rows = nullptr;
+};
+
 struct BlockDump {
   int block;
   std::vector<std::uint16_t> mixer_out;  // [T][dim] bf16
@@ -101,9 +110,18 @@ class Engine {
                const std::function<void(const BlockDump&)>& dump = {});
   // Same, from a span; logits (vocab floats, host) may be null. Synchronises before returning. prompt: run the
   // prefill kernels at every pass size, so a prompt's state does not depend on where it is split (cache restores).
+  // images: runs (absolute positions) whose rows replace the embeddings of the tokens they cover.
   void Forward(Session& s, std::span<const std::int32_t> tokens, float* logits,
-               const std::function<void(const BlockDump&)>& dump = {}, bool prompt = false);
-  void Prefill(Session& s, std::span<const std::int32_t> tokens, float* logits) { Forward(s, tokens, logits, {}, true); }
+               const std::function<void(const BlockDump&)>& dump = {}, bool prompt = false,
+               std::span<const ImageRun> images = {});
+  void Prefill(Session& s, std::span<const std::int32_t> tokens, float* logits, std::span<const ImageRun> images = {}) {
+    Forward(s, tokens, logits, {}, true, images);
+  }
+  // Pixtral vision encoder (HasVision): pixels [3][height][width] f32, normalized, width and height multiples of
+  // patch * merge. Returns the (height / 28) * (width / 28) input rows [rows][dim] (bf16, raster order) that replace
+  // the image's [IMG] tokens. Runs on the engine's stream: call it where the forward passes run.
+  [[nodiscard]] bool HasVision() const { return vision_; }
+  [[nodiscard]] std::vector<std::uint16_t> EncodeImage(const float* pixels, int width, int height);
   // Logits of the token at the frontier (pos - 1), from the saved residual streams.
   void ReadLogits(Session& s, float* logits);
   void Reset(Session& s);
@@ -152,8 +170,11 @@ class Engine {
   void MtpPass(Session& s, int pos0, int T, bool full, bool prompt);
   void NoteDraftTokens(Session& s, const std::int32_t* tokens, int T);
   void MtpFrontierHidden(Session& s);
+  void ApplyImages(Session& s, int pos0, int T);
   Config cfg_;
   bool mtp_ = false;
+  bool vision_ = false;
+  std::span<const ImageRun> images_;  // during Forward
   int verify_pos_ = -1, verify_rows_ = 0;
   double head_margin_ = std::numeric_limits<double>::quiet_NaN();  // for Chunk's logit rows (Verify)
   std::string identity_;

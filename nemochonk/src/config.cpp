@@ -69,6 +69,27 @@ std::optional<Config> ParseConfig(const std::string& text, std::string* error) {
       c.mtp_fp8_kv = md->find("fp8_kv_cache") && md->find("fp8_kv_cache")->as_bool();
   }
   c.pattern = p.member_str("hybrid_layer_pattern");
+  if (const Value* v = Obj(p, "vision_encoder")) {
+    c.vision_dim = static_cast<int>(v->member_size("hidden_size"));
+    c.vision_layers = static_cast<int>(v->member_size("num_hidden_layers"));
+    c.vision_heads = static_cast<int>(v->member_size("num_attention_heads"));
+    c.vision_hidden = static_cast<int>(v->member_size("intermediate_size"));
+    c.patch = static_cast<int>(v->member_size("patch_size"));
+    c.merge = static_cast<int>(v->member_size("spatial_merge_size"));
+    c.max_image = static_cast<int>(v->member_size("max_image_size"));
+    c.image_token = static_cast<int>(v->member_size("image_token_id"));
+    c.image_break = static_cast<int>(v->member_size("image_break_token_id"));
+    c.image_end = static_cast<int>(v->member_size("image_end_token_id"));
+    c.vision_theta = static_cast<float>(v->member_double("rope_theta"));
+    // What this port implements (vLLM pixtral.py as wrapped by mistral_large5): patch merge, pre-projector
+    // RMSNorm, bias-free adapter with tanh GELU, 128-wide heads.
+    if (v->member_str("mm_projector_id") != "patch_merge" || !v->find("add_pre_mm_projector_layer_norm") ||
+        !v->find("add_pre_mm_projector_layer_norm")->as_bool() || v->member_size("num_channels") != 3 ||
+        (v->find("adapter_bias") && v->find("adapter_bias")->as_bool()) || c.merge != 2 ||
+        !v->find("projector_gelu_tanh_approximate") || !v->find("projector_gelu_tanh_approximate")->as_bool() ||
+        c.vision_dim != 128 * c.vision_heads)
+      c.vision_layers = 0;
+  }
 
   // Semantics this port implements; anything else is a different model.
   if (p.member_str("nope") != "nope") return fail("only NoPE attention is supported");

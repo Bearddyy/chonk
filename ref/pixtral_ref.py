@@ -64,6 +64,8 @@ os.makedirs(a.out, exist_ok=True)
 json.dump({"tokens": encoding.tokens, "grid_h": H, "grid_w": W, "size": [pixels.shape[2], pixels.shape[1]],
            "source_size": list(image.size)}, open(os.path.join(a.out, "tokens.json"), "w"))
 np.save(os.path.join(a.out, "pixels.npy"), pixels)
+pixels.tofile(os.path.join(a.out, "pixels.f32"))
+open(os.path.join(a.out, "size.txt"), "w").write(f"{pixels.shape[2]} {pixels.shape[1]}\n")
 
 index = json.load(open(os.path.join(a.weights, "consolidated.safetensors.index.json")))["weight_map"]
 dt = torch.float32 if a.mode == "f32" else torch.bfloat16
@@ -88,6 +90,7 @@ x = torch.from_numpy(pixels).to(dt)
 patches = x.reshape(3, H, P, W, P).permute(1, 3, 0, 2, 4).reshape(H * W, 3 * P * P)
 h = lin(patches, w("vision_encoder.patch_conv.weight").reshape(D, -1))
 h = rms(h, w("vision_encoder.ln_pre.weight"), 1e-5)
+np.save(os.path.join(a.out, "h_layer0.npy"), h.float().numpy())
 
 # 2-D RoPE: freqs over head_dim pairs; pair i < HD/4 rotates by row * freqs[2i], else col * freqs[2(i-HD/4)+1].
 freqs = 1.0 / (vc["rope_theta"] ** (torch.arange(0, HD, 2).float() / HD))
@@ -119,6 +122,8 @@ for l in range(L):
     u = lin(hn, w(pre + "feed_forward.w3.weight"))
     act = (torch.nn.functional.silu(g.float()) * u.float()).to(dt)
     h = h + lin(act, w(pre + "feed_forward.w2.weight"))
+    if l in (0, 1, 3, 9, 19):
+        np.save(os.path.join(a.out, f"h_layer{l + 1}.npy"), h.float().numpy())
     print(f"layer {l} done", file=sys.stderr, flush=True)
 
 h = rms(h, w("pre_mm_projector_norm.weight"), params["norm_eps"])

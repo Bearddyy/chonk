@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "checkpoint.hpp"
+#include "hip/vision_ops.hpp"
 
 namespace nemochonk {
 namespace {
@@ -177,8 +178,20 @@ struct MtpW {
   MoeW moe;
 };
 
+// Pixtral vision encoder, BF16 as in the checkpoint (patch conv as a [dim][640] matrix: (c, y, x) zero-padded).
+struct VisionLayerW {
+  Mat qkv, wo, w13, w2;
+  const bf16 *attn_norm = nullptr, *ffn_norm = nullptr;
+};
+struct VisionW {
+  Mat patch, merge, w_in, w_out;
+  const bf16 *ln_pre = nullptr, *pre_norm = nullptr;
+  std::vector<VisionLayerW> layers;
+};
+
 struct Model {
   DeviceAlloc mem;
+  VisionW vision;
   std::vector<BlockW> blocks;
   MtpW mtp{};
   const bf16* emb = nullptr;
@@ -230,6 +243,7 @@ class Loader {
     return static_cast<const bf16*>(Raw(name));
   }
   const float* F32(const std::string& name) { return Floats(ck_.F32(name)); }
+  const void* Device(const void* host, std::size_t bytes) { return Upload(host, bytes); }
 
   // Rows of the named BF16 matrices, concatenated, in format fmt.
   Mat Matrix(const std::vector<std::string>& names, Fmt fmt) {
@@ -579,6 +593,39 @@ Engine::Engine(const std::string& model_dir, const LoadOptions& opt) {
     m_->ro_rf = L.Floats(rf);
   }
   m_->final_norm = L.Bf16("norm.weight");
+  vision_ = opt.vision && c.vision_layers > 0 && ck.Has("vision_encoder.patch_conv.weight") &&
+            !(std::getenv("NEMOCHONK_VISION") && *std::getenv("NEMOCHONK_VISION") == '0');
+  if (vision_) {
+    VisionW& v = m_->vision;
+    const int vd = c.vision_dim, pk = 3 * c.patch * c.patch, pk_pad = (pk + 127) / 128 * 128;
+    const auto& pc = ck.Get("vision_encoder.patch_conv.weight");
+    if (pc.dtype != gufo::safetensors::Dtype::kBF16 || pc.Elements() != static_cast<std::uint64_t>(vd) * pk)
+      throw std::runtime_error("vision_encoder.patch_conv: unexpected shape");
+    std::vector<std::uint16_t> padded(static_cast<std::size_t>(vd) * pk_pad, 0);
+    const auto* src = reinterpret_cast<const std::uint16_t*>(pc.data);
+    for (int r = 0; r < vd; ++r) std::copy_n(src + static_cast<std::size_t>(r) * pk, pk, &padded[static_cast<std::size_t>(r) * pk_pad]);
+    v.patch = Mat{Fmt::kBf16, vd, pk_pad, L.Device(padded.data(), padded.size() * 2), nullptr};
+    v.ln_pre = L.Bf16("vision_encoder.ln_pre.weight");
+    for (int l = 0; l < c.vision_layers; ++l) {
+      const std::string p = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+      VisionLayerW lw;
+      lw.qkv = L.Matrix({p + "attention.wq", p + "attention.wk", p + "attention.wv"}, Fmt::kBf16);
+      lw.wo = L.Matrix({p + "attention.wo"}, Fmt::kBf16);
+      lw.w13 = L.Matrix({p + "feed_forward.w1", p + "feed_forward.w3"}, Fmt::kBf16);
+      lw.w2 = L.Matrix({p + "feed_forward.w2"}, Fmt::kBf16);
+      lw.attn_norm = L.Bf16(p + "attention_norm.weight");
+      lw.ffn_norm = L.Bf16(p + "ffn_norm.weight");
+      if (lw.qkv.n != 3 * vd || lw.qkv.k != vd || lw.w13.n != 2 * c.vision_hidden || lw.w2.k != c.vision_hidden)
+        throw std::runtime_error(p + ": unexpected vision shapes");
+      v.layers.push_back(lw);
+    }
+    v.pre_norm = L.Bf16("pre_mm_projector_norm.weight");
+    v.merge = L.Matrix({"patch_merger.merging_layer"}, Fmt::kBf16);
+    v.w_in = L.Matrix({"vision_language_adapter.w_in"}, Fmt::kBf16);
+    v.w_out = L.Matrix({"vision_language_adapter.w_out"}, Fmt::kBf16);
+    if (v.merge.k != 4 * vd || v.w_in.n != c.dim || v.w_out.n != c.dim)
+      throw std::runtime_error("vision projector: unexpected shapes");
+  }
   mtp_ = opt.mtp && c.mtp_depth > 0 && ck.Has("mtp_linear.weight");
   if (mtp_) {
     MtpW& t = m_->mtp;
@@ -698,6 +745,8 @@ struct Scratch {
   // MTP: input rows [T][2D], residual [T][D], the hidden state before the pass's first row and after its last
   // (draft) row, draft tokens; verify history of GDP state and conv inputs per GDP slot.
   bf16 *CAT = nullptr, *MS = nullptr, *HP = nullptr, *HM = nullptr;
+  bf16* IMG = nullptr;  // image rows of the pass [T][D] and their positions
+  std::int32_t* IMGPOS = nullptr;
   std::int32_t* TOKM = nullptr;
   float* PROBM = nullptr;  // draft probabilities [kMaxVerify]
   float* COARSE = nullptr;  // head screening: coarse scores [kMaxVerify][vocab], seeds [kMaxVerify][kHeadSeeds + 1]
@@ -778,6 +827,8 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->ILCOUNT = u(s->istored_rows);
   Check(hipMemset(s->ILCOUNT, 0, s->istored_rows * 4), "scratch");
   s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(D);
+  s->IMG = b(T * D);
+  s->IMGPOS = static_cast<std::int32_t*>(s->mem.Get(T * 4));
   s->TOKM = static_cast<std::int32_t*>(s->mem.Get(64));
   s->PROBM = static_cast<float*>(s->mem.Get(64));
   const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
@@ -794,7 +845,13 @@ void Engine::Forward(Session& s, const std::vector<std::int32_t>& tokens, std::v
 }
 
 void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* logits,
-                     const std::function<void(const BlockDump&)>& dump, bool prompt) {
+                     const std::function<void(const BlockDump&)>& dump, bool prompt,
+                     std::span<const ImageRun> images) {
+  images_ = images;
+  struct ClearImages {
+    std::span<const ImageRun>& v;
+    ~ClearImages() { v = {}; }
+  } clear_images{images_};
   if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
   if (tokens.empty()) throw std::invalid_argument("nemochonk: empty forward");
   if (s.pos + tokens.size() > static_cast<std::size_t>(s.capacity))
@@ -1248,6 +1305,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
   if (verify && (T > kMaxVerify || T > kGemvTokens)) throw std::logic_error("Chunk: verify rows");
   Check(hipMemcpyAsync(x->TOK, tokens, T * 4, hipMemcpyHostToDevice, st), "tokens");
   gpu::Embed(m_->emb, x->TOK, T, NS, Dm, x->S, st);
+  if (!images_.empty()) ApplyImages(s, pos0, T);
   const bool want_hidden = logit_rows > 0 || mtp_;
 
   // Residual-stream steps: each write is fused with the reads that follow it (WideStep).
@@ -1386,6 +1444,13 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
     // MTP row r: token r with the trunk's hidden state at r - 1 (HP for the first row).
     const MtpW& t = m_->mtp;
     gpu::RmsNormRows(m_->emb, Dm, x->TOK, T, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
+    // Image rows: the MTP layer sees the image embeddings too (stream 0 of the rows ApplyImages wrote).
+    for (const ImageRun& r : images_) {
+      const int a = std::max(r.pos, pos0), e = std::min(r.pos + r.count, pos0 + T);
+      if (a < e)
+        gpu::RmsNormRows(x->S + static_cast<std::size_t>(a - pos0) * NS * Dm, NS * Dm, nullptr, e - a, Dm, t.norm_e,
+                         c.norm_eps, x->CAT + static_cast<std::size_t>(a - pos0) * 2 * Dm, 2 * Dm, st);
+    }
     gpu::RmsNormRows(x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
     if (T > 1)
       gpu::RmsNormRows(x->HF, Dm, nullptr, T - 1, Dm, t.norm_h, c.norm_eps, x->CAT + 3 * Dm, 2 * Dm, st);
@@ -1394,6 +1459,123 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
     MtpPass(s, pos0, T, false, prompt);
   }
   s.pos += T;
+}
+
+
+void Engine::ApplyImages(Session& s, int pos0, int T) {
+  (void)s;
+  const Config& c = cfg_;
+  std::vector<std::uint16_t> rows;
+  std::vector<std::int32_t> pos;
+  for (const ImageRun& r : images_) {
+    const int a = std::max(r.pos, pos0), e = std::min(r.pos + r.count, pos0 + T);
+    for (int p = a; p < e; ++p) {
+      const std::uint16_t* row = r.rows + static_cast<std::size_t>(p - r.pos) * c.dim;
+      rows.insert(rows.end(), row, row + c.dim);
+      pos.push_back(p);
+    }
+  }
+  if (pos.empty()) return;
+  Scratch* x = GetScratch(c, s.capacity);
+  // The staging rows may still be read by an earlier pass of this forward.
+  Check(hipStreamSynchronize(stream_), "image rows");
+  Check(hipMemcpy(x->IMG, rows.data(), rows.size() * 2, hipMemcpyHostToDevice), "image rows");
+  Check(hipMemcpy(x->IMGPOS, pos.data(), pos.size() * 4, hipMemcpyHostToDevice), "image rows");
+  gpu::EmbedRows(x->IMG, x->IMGPOS, static_cast<int>(pos.size()), pos0, c.streams, c.dim, x->S, stream_);
+}
+
+std::vector<std::uint16_t> Engine::EncodeImage(const float* pixels, int width, int height) {
+  if (!vision_) throw std::logic_error("nemochonk: no vision encoder");
+  const Config& c = cfg_;
+  const VisionW& v = m_->vision;
+  const int P = c.patch, cell = P * c.merge;
+  if (width <= 0 || height <= 0 || width % cell || height % cell || width > c.max_image || height > c.max_image)
+    throw std::invalid_argument("nemochonk: image size must be a multiple of 28 up to the maximum");
+  const int gw = width / P, gh = height / P, N = gw * gh, vd = c.vision_dim, F = c.vision_hidden, K = v.patch.k;
+  const int NM = N / (c.merge * c.merge), H = c.vision_heads;
+  hipStream_t st = stream_;
+  // Patches [N][K] in the conv weight's (c, y, x) order, zero-padded; pixels rounded to bf16 (Mistral's BF16 tower).
+  std::vector<std::uint16_t> patches(static_cast<std::size_t>(N) * K, 0);
+  for (int n = 0; n < N; ++n) {
+    const int gy = n / gw, gx = n % gw;
+    std::uint16_t* out = &patches[static_cast<std::size_t>(n) * K];
+    for (int ch = 0; ch < 3; ++ch)
+      for (int y = 0; y < P; ++y)
+        for (int xx = 0; xx < P; ++xx)
+          out[(ch * P + y) * P + xx] = F32ToBf16(
+              pixels[(static_cast<std::size_t>(ch) * height + gy * P + y) * width + gx * P + xx]);
+  }
+  // 2-D RoPE (cos, sin) per patch and pair: pairs 0..31 rotate with the row, 32..63 with the column; frequency
+  // 1 / theta^(2j / 128) for j = 2i (rows) and 2i + 1 (columns), as vLLM's precompute_freqs_cis_2d in f32.
+  std::vector<float> cs(static_cast<std::size_t>(N) * 128);
+  float freq[64];
+  for (int j = 0; j < 64; ++j) freq[j] = 1.0f / std::pow(c.vision_theta, static_cast<float>(2 * j) / 128.0f);
+  for (int n = 0; n < N; ++n)
+    for (int p = 0; p < 64; ++p) {
+      const float a = p < 32 ? static_cast<float>(n / gw) * freq[2 * p] : static_cast<float>(n % gw) * freq[2 * (p - 32) + 1];
+      cs[(static_cast<std::size_t>(n) * 64 + p) * 2] = static_cast<float>(std::cos(static_cast<double>(a)));
+      cs[(static_cast<std::size_t>(n) * 64 + p) * 2 + 1] = static_cast<float>(std::sin(static_cast<double>(a)));
+    }
+  DeviceAlloc mem;
+  auto b = [&](std::size_t n) { return static_cast<bf16*>(mem.Get(n * 2)); };
+  const std::size_t n = static_cast<std::size_t>(N);
+  auto* Hs = static_cast<float*>(mem.Get(n * vd * 4));  // residual stream, f32 (Mistral's tower rounds it to bf16)
+  bf16 *PT = b(n * K), *HN = b(n * vd), *QKV = b(n * 3 * vd), *AT = b(n * vd), *R = b(n * vd);
+  bf16 *GU = b(n * 2 * F), *ACT = b(n * F), *MG = b(n * vd), *M1 = b(NM * vd), *A1 = b(NM * c.dim);
+  bf16* OUT = b(NM * c.dim);
+  auto* CS = static_cast<float2*>(mem.Get(cs.size() * 4));
+  Check(hipMemcpyAsync(PT, patches.data(), patches.size() * 2, hipMemcpyHostToDevice, st), "vision");
+  Check(hipMemcpyAsync(CS, cs.data(), cs.size() * 4, hipMemcpyHostToDevice, st), "vision");
+  auto gemm = [&](const Mat& m, const bf16* in, int ldx, bf16* out, int ldo, int rows) {
+    gpu::GemmArgs g;
+    g.m = m;
+    g.x = in;
+    g.ldx = ldx;
+    g.out = out;
+    g.ldo = ldo;
+    g.tokens = rows;
+    g.epi = gpu::Epi::kBf16;
+    gpu::Gemm(g, st);
+  };
+  gemm(v.patch, PT, K, R, vd, N);
+  gpu::RmsNormRows(R, vd, nullptr, N, vd, v.ln_pre, 1e-5f, HN, vd, st);
+  gpu::VisionAdd(Hs, HN, n * vd, true, st);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(vd / H));
+  // Debug (NEMOCHONK_VISION_LAYERS=L): return the residual after L layers ([N][vision_dim]) instead.
+  static const int debug_layers = std::getenv("NEMOCHONK_VISION_LAYERS") ? std::atoi(std::getenv("NEMOCHONK_VISION_LAYERS")) : -1;
+  int done = 0;
+  for (const VisionLayerW& l : v.layers) {
+    if (done++ == debug_layers) break;
+    gpu::RmsNormF32(Hs, N, vd, l.attn_norm, 1e-5f, HN, st);
+    gemm(l.qkv, HN, vd, QKV, 3 * vd, N);
+    gpu::VisionRope(QKV, QKV + vd, 3 * vd, N, H, CS, st);
+    gpu::VisionAttention(QKV, QKV + vd, QKV + 2 * vd, 3 * vd, N, H, scale, AT, vd, st);
+    gemm(l.wo, AT, vd, R, vd, N);
+    gpu::VisionAdd(Hs, R, n * vd, false, st);
+    gpu::RmsNormF32(Hs, N, vd, l.ffn_norm, 1e-5f, HN, st);
+    gemm(l.w13, HN, vd, GU, 2 * F, N);
+    gpu::VisionSwiGlu(GU, N, F, ACT, st);
+    gemm(l.w2, ACT, F, R, vd, N);
+    gpu::VisionAdd(Hs, R, n * vd, false, st);
+  }
+  if (debug_layers >= 0) {
+    std::vector<float> hf(n * vd);
+    Check(hipMemcpyAsync(hf.data(), Hs, hf.size() * 4, hipMemcpyDeviceToHost, st), "vision");
+    Check(hipStreamSynchronize(st), "vision");
+    std::vector<std::uint16_t> out(n * vd);
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = F32ToBf16(hf[i]);
+    return out;
+  }
+  gpu::RmsNormF32(Hs, N, vd, v.pre_norm, c.norm_eps, HN, st);
+  gpu::VisionMerge(HN, gh, gw, vd, MG, st);
+  gemm(v.merge, MG, 4 * vd, M1, vd, NM);
+  gemm(v.w_in, M1, vd, A1, c.dim, NM);
+  gpu::VisionGeluTanh(A1, static_cast<std::size_t>(NM) * c.dim, st);
+  gemm(v.w_out, A1, c.dim, OUT, c.dim, NM);
+  std::vector<std::uint16_t> out(static_cast<std::size_t>(NM) * c.dim);
+  Check(hipMemcpyAsync(out.data(), OUT, out.size() * 2, hipMemcpyDeviceToHost, st), "vision");
+  Check(hipStreamSynchronize(st), "vision");
+  return out;
 }
 
 }  // namespace nemochonk

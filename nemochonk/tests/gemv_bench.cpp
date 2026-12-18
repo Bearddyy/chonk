@@ -81,6 +81,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
     else if (!std::strcmp(argv[i], "--sweep")) sweep = true;
   }
+  hipStream_t st;
+  Check(hipStreamCreate(&st), "stream");
   const std::vector<Case> cases = {
       {"head q8", Fmt::kQ8, 262144, 3072, 0, 1, false},
       {"gdp qkvz q8", Fmt::kQ8, 18432, 3072, 0, 1, false},
@@ -98,10 +100,92 @@ int main(int argc, char** argv) {
       {"gdp qkvz q8 T4", Fmt::kQ8, 18432, 3072, 0, 4, false},
       {"shared w1 fp8 T4", Fmt::kFp8, 4096, 3072, 0, 4, true},
   };
+  if (argc > 1 && !std::strcmp(argv[1], "--wide")) {
+    // WideStep (write + 2 reads) against WideWrite + WideRead x2, byte for byte.
+    const int T = 3, NS = 3, D = 3072;
+    std::mt19937 r2(7);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<std::uint16_t> hS(T * NS * D), hu(T * D), hw(D), hw2(D);
+    for (auto& v : hS) v = Bf16(nd(r2));
+    for (auto& v : hu) v = Bf16(nd(r2));
+    for (auto& v : hw) v = Bf16(1.0f + 0.1f * nd(r2));
+    for (auto& v : hw2) v = Bf16(1.0f + 0.1f * nd(r2));
+    std::vector<float> hf = {0.3f, 0.5f, 0.71f}, hf2 = {0.9f, 0.13f, 0.4f}, hret = {0.97f, 0.91f, 0.99f},
+                       hwr = {0.6f, 1.3f, 0.2f};
+    auto up = [](const void* h, std::size_t n) {
+      void* d;
+      Check(hipMalloc(&d, n), "malloc");
+      Check(hipMemcpy(d, h, n, hipMemcpyHostToDevice), "copy");
+      return d;
+    };
+    bf16* S1 = static_cast<bf16*>(up(hS.data(), hS.size() * 2));
+    bf16* S2 = static_cast<bf16*>(up(hS.data(), hS.size() * 2));
+    bf16* u = static_cast<bf16*>(up(hu.data(), hu.size() * 2));
+    bf16* w = static_cast<bf16*>(up(hw.data(), D * 2));
+    bf16* w2 = static_cast<bf16*>(up(hw2.data(), D * 2));
+    float* f = static_cast<float*>(up(hf.data(), 12));
+    float* f2 = static_cast<float*>(up(hf2.data(), 12));
+    float* ret = static_cast<float*>(up(hret.data(), 12));
+    float* wr = static_cast<float*>(up(hwr.data(), 12));
+    bf16 *o1, *o2, *p1, *p2;
+    for (bf16** o : {&o1, &o2, &p1, &p2}) Check(hipMalloc(o, T * D * 2), "malloc");
+    gpu::WideWrite(S1, T, NS, D, u, nullptr, ret, wr, st);
+    gpu::WideRead(S1, T, NS, D, f, w, 1e-5f, o1, st);
+    gpu::WideRead(S1, T, NS, D, f2, w2, 1e-5f, o2, st);
+    gpu::WideStepArgs a;
+    a.S = S2;
+    a.streams = NS;
+    a.D = D;
+    a.eps = 1e-5f;
+    a.u = u;
+    a.ret = ret;
+    a.wr = wr;
+    a.reads = 2;
+    a.out[0] = {f, w, p1, false};
+    a.out[1] = {f2, w2, p2, false};
+    gpu::WideStep(a, T, st);
+    Check(hipStreamSynchronize(st), "sync");
+    auto diff = [&](const void* x, const void* y, std::size_t n, const char* what) {
+      std::vector<std::uint16_t> hx(n), hy(n);
+      Check(hipMemcpy(hx.data(), x, n * 2, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(hy.data(), y, n * 2, hipMemcpyDeviceToHost), "copy");
+      std::size_t bad = 0, first = n;
+      for (std::size_t i = 0; i < n; ++i)
+        if (hx[i] != hy[i]) {
+          ++bad;
+          if (first == n) first = i;
+        }
+      std::printf("%-6s %zu of %zu differ (first %zu)\n", what, bad, n, first);
+    };
+    diff(S1, S2, hS.size(), "S");
+    {
+      std::vector<std::uint16_t> a1(hS.size()), a2(hS.size());
+      Check(hipMemcpy(a1.data(), S1, a1.size() * 2, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(a2.data(), S2, a2.size() * 2, hipMemcpyDeviceToHost), "copy");
+      auto f32 = [](std::uint16_t h) {
+        std::uint32_t u = static_cast<std::uint32_t>(h) << 16;
+        float v;
+        std::memcpy(&v, &u, 4);
+        return v;
+      };
+      int shown = 0;
+      for (std::size_t n = 0; n < a1.size() && shown < 5; ++n) {
+        if (a1[n] == a2[n]) continue;
+        const int t = n / (NS * D), j = (n / D) % NS, i = n % D;
+        const float sv = f32(hS[n]), uv = f32(hu[t * D + i]);
+        const float e = sv * hret[j] + uv * hwr[j];
+        std::printf("  t%d j%d i%d s=%.9g u=%.9g ref=%.9g (bf16 %04x) write=%04x step=%04x fma1=%.9g fma2=%.9g\n", t, j,
+                    i, sv, uv, e, Bf16(e), a1[n], a2[n], std::fma(sv, hret[j], uv * hwr[j]),
+                    std::fma(uv, hwr[j], sv * hret[j]));
+        ++shown;
+      }
+    }
+    diff(o1, p1, T * D, "read1");
+    diff(o2, p2, T * D, "read2");
+    return 0;
+  }
   constexpr int kSlots = 10;
   std::mt19937 rng(1234);
-  hipStream_t st;
-  Check(hipStreamCreate(&st), "stream");
   std::printf("%-18s %10s %10s %9s %9s %9s %9s\n", "case", "maxdiff", "rel", "ref us", "new us", "ref GB/s",
               "new GB/s");
   for (const Case& c : cases) {

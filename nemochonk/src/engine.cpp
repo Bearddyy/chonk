@@ -676,15 +676,55 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
     gpu::Gemm(q, st);
   };
 
+  // Residual-stream steps: each write is fused with the reads that follow it (WideStep).
+  auto step = [&](const bf16* u, const bf16* u2, const float* ret, const float* wr, std::size_t next) {
+    gpu::WideStepArgs a;
+    a.S = x->S;
+    a.streams = NS;
+    a.D = Dm;
+    a.eps = c.norm_eps;
+    a.u = u;
+    a.u2 = u2;
+    a.ret = ret;
+    a.wr = wr;
+    if (next < c.blocks.size()) {
+      const BlockW& nw = m_->blocks[next];
+      a.out[a.reads++] = {nw.attn.rf, nw.attn.norm, x->A, false};
+      if (c.blocks[next].ffn == Ffn::kMoe) a.out[a.reads++] = {nw.sc_rf, nw.sc_norm, x->R, false};
+    } else if (want_logits) {
+      a.out[a.reads++] = {m_->ro_rf, m_->final_norm, x->HF, false};
+    }
+    gpu::WideStep(a, T, st);
+  };
+  auto gemv_pair = [&](const Mat& m1, void* out1, int ldo1, gpu::Epi e1, const Mat& m2, void* out2, int ldo2,
+                       gpu::Epi e2, const bf16* in, int ldx) {
+    if (T != 1) {
+      gemv(m1, in, ldx, out1, ldo1, e1, false);
+      gemv(m2, in, ldx, out2, ldo2, e2, false);
+      return;
+    }
+    gpu::GemvArgs g1, g2;
+    g1.m = m1;
+    g1.x = in;
+    g1.ldx = ldx;
+    g1.out = out1;
+    g1.ldo = ldo1;
+    g1.epi = e1;
+    g2 = g1;
+    g2.m = m2;
+    g2.out = out2;
+    g2.ldo = ldo2;
+    g2.epi = e2;
+    gpu::GemvPair(g1, g2, st);
+  };
+
+  step(nullptr, nullptr, nullptr, nullptr, 0);
   for (std::size_t bi = 0; bi < c.blocks.size(); ++bi) {
     const Block& b = c.blocks[bi];
     const BlockW& w = m_->blocks[bi];
-    gpu::WideRead(x->S, T, NS, Dm, w.attn.rf, w.attn.norm, c.norm_eps, x->A, st);
-    if (b.ffn == Ffn::kMoe) gpu::WideRead(x->S, T, NS, Dm, w.sc_rf, w.sc_norm, c.norm_eps, x->R, st);
     if (b.mixer == Mixer::kGdp) {
       const int slot = b.gdp_slot;
-      gemv(w.gdp.qkvz, x->A, Dm, x->P, P, gpu::Epi::kBf16, false);
-      gemv(w.gdp.db, x->A, Dm, x->DB, w.gdp.db.n, gpu::Epi::kBf16, false);
+      gemv_pair(w.gdp.qkvz, x->P, P, gpu::Epi::kBf16, w.gdp.db, x->DB, w.gdp.db.n, gpu::Epi::kBf16, x->A, Dm);
       gpu::GdpConv(x->P, P, T, C, w.gdp.conv, s.conv[slot], x->Y, st);
       gpu::GdpArgs ga{x->Y,       x->DB,       w.gdp.db.n, w.gdp.nexpA, w.gdp.dtb,  s.ssm[slot],
                       x->O,       T,           c.gdp_heads, c.gdp_k,    c.gdp_v,    c.gdp_updates,
@@ -735,18 +775,31 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       }
       gemv(w.dsa.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
     }
-    gpu::WideWrite(x->S, T, NS, Dm, x->M, nullptr, w.attn.ret, w.attn.wr, st);
+    if (b.ffn == Ffn::kNone) {
+      step(x->M, nullptr, w.attn.ret, w.attn.wr, bi + 1);
+    } else {
+      // F feeds only activation-quantised projections (dense / shared w1): quantised here.
+      gpu::WideStepArgs a;
+      a.S = x->S;
+      a.streams = NS;
+      a.D = Dm;
+      a.eps = c.norm_eps;
+      a.u = x->M;
+      a.ret = w.attn.ret;
+      a.wr = w.attn.wr;
+      a.reads = 1;
+      a.out[0] = {w.ffn.rf, w.ffn.norm, x->F, true};
+      gpu::WideStep(a, T, st);
+    }
 
     if (b.ffn == Ffn::kDense) {
-      gpu::WideRead(x->S, T, NS, Dm, w.ffn.rf, w.ffn.norm, c.norm_eps, x->F, st);
-      gemv(w.dense.w1, x->F, Dm, x->H, c.hidden, gpu::Epi::kRelu2Dense, true);
+      gemv(w.dense.w1, x->F, Dm, x->H, c.hidden, gpu::Epi::kRelu2Dense, false);
       gemv(w.dense.w2, x->H, c.hidden, x->U, Dm, gpu::Epi::kBf16, true);
-      gpu::WideWrite(x->S, T, NS, Dm, x->U, nullptr, w.ffn.ret, w.ffn.wr, st);
+      step(x->U, nullptr, w.ffn.ret, w.ffn.wr, bi + 1);
     } else if (b.ffn == Ffn::kMoe) {
-      gpu::WideRead(x->S, T, NS, Dm, w.ffn.rf, w.ffn.norm, c.norm_eps, x->F, st);
-      gemv(w.moe.gate, x->R, Dm, x->LG, c.n_experts, gpu::Epi::kF32, false);
+      gemv_pair(w.moe.gate, x->LG, c.n_experts, gpu::Epi::kF32, w.moe.down, x->Z, c.latent, gpu::Epi::kBf16, x->R,
+                Dm);
       gpu::Router(x->LG, T, c.n_experts, w.moe.bias, c.top_k, c.routed_scale, x->IDS, x->WTS, st);
-      gemv(w.moe.down, x->R, Dm, x->Z, c.latent, gpu::Epi::kBf16, false);
       if (T <= kGemvTokens) {
         gpu::GemvArgs g;
         g.m = w.moe.e1;
@@ -798,9 +851,9 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       }
       gpu::ExpertCombine(x->EO, x->IDS, x->WTS, T, c.top_k, c.latent, w.moe.rnorm, c.norm_eps, x->EY, st);
       gemv(w.moe.up, x->EY, c.latent, x->RT, Dm, gpu::Epi::kBf16, false);
-      gemv(w.moe.shared.w1, x->F, Dm, x->SH, c.expert_hidden, gpu::Epi::kRelu2Dense, true);
+      gemv(w.moe.shared.w1, x->F, Dm, x->SH, c.expert_hidden, gpu::Epi::kRelu2Dense, false);
       gemv(w.moe.shared.w2, x->SH, c.expert_hidden, x->SO, Dm, gpu::Epi::kBf16, true);
-      gpu::WideWrite(x->S, T, NS, Dm, x->RT, x->SO, w.ffn.ret, w.ffn.wr, st);
+      step(x->RT, x->SO, w.ffn.ret, w.ffn.wr, bi + 1);
     }
     if (dump) {
       BlockDump d;
@@ -817,8 +870,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       dump(d);
     }
   }
-  if (want_logits) {
-    gpu::WideRead(x->S, T, NS, Dm, m_->ro_rf, m_->final_norm, c.norm_eps, x->HF, st);
+  if (want_logits) {  // HF was read by the last block's step
     gpu::GemvArgs g;
     g.m = m_->head;
     g.x = x->HF + static_cast<std::size_t>(T - 1) * Dm;

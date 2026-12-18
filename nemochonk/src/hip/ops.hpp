@@ -53,6 +53,8 @@ struct GemvArgs {
   Epi epi = Epi::kBf16;
 };
 void Gemv(const GemvArgs& a, hipStream_t stream);
+// Two projections in one launch (one token, no activation quant); else two Gemv calls. Same results.
+void GemvPair(const GemvArgs& a1, const GemvArgs& a2, hipStream_t stream);
 void GemvTune(int rows_per_wave, int groups_per_step, int waves_per_row);  // bench override; 0 = heuristic
 void GemvReference(const GemvArgs& a, hipStream_t stream);  // first version, for tests
 
@@ -94,6 +96,28 @@ void ActQuant(const bf16* x, int ldx, int T, int k, bf16* out, int ldo, hipStrea
 void WideRead(const bf16* S, int T, int streams, int D, const float* f /*host-constant, device ptr*/,
               const bf16* w, float eps, bf16* out, hipStream_t stream);
 // S[t][i] = bf16(S[t][i] * ret[i] + (u[t] + u2[t]) * wr[i]); u2 may be null.
+// Residual-stream step: S = S * ret + (u [+ u2]) * wr (skipped when u is null), then up to two reads
+// out = RMSNorm(sum_j S_j f_j) * w, optionally fake-quantised to MXFP8 (the input of an activation-quantised
+// projection). Same arithmetic as WideWrite + WideRead (+ ActQuant).
+inline constexpr int kMaxStreams = 4;
+struct WideOut {
+  const float* f = nullptr;
+  const bf16* w = nullptr;
+  bf16* out = nullptr;
+  bool quant = false;
+};
+struct WideStepArgs {
+  bf16* S = nullptr;
+  int streams = 0, D = 0;
+  float eps = 0.0f;
+  const bf16* u = nullptr;
+  const bf16* u2 = nullptr;
+  const float* ret = nullptr;
+  const float* wr = nullptr;
+  int reads = 0;
+  WideOut out[2];
+};
+void WideStep(const WideStepArgs& a, int T, hipStream_t stream);
 void WideWrite(bf16* S, int T, int streams, int D, const bf16* u, const bf16* u2, const float* ret,
                const float* wr, hipStream_t stream);
 // S[t][i] = emb[tokens[t]] for all streams.

@@ -88,6 +88,20 @@ __device__ __forceinline__ void FakeMxfp8(float* v) {
   }
 }
 
+// FakeMxfp8 of one element whose 32-group is spread one element per lane over a whole wave.
+__device__ __forceinline__ float WaveMax(float v);
+__device__ __forceinline__ float QuantLane(float v) {
+  const float amax = WaveMax(fabsf(v));
+  const std::uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+  const std::uint32_t exponent = (bits >> 23) & 0xFFu, mantissa = bits & 0x7FFFFFu;
+  const std::uint32_t round_up = (mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u));
+  std::uint32_t e8m0 = exponent + round_up;
+  if (e8m0 > 254u) e8m0 = 254u;
+  const float inv = e8m0 == 0u ? 0.0f : __uint_as_float((254u - e8m0) << 23);
+  const float scale = __uint_as_float(e8m0 << 23);
+  return RoundBf(RoundE4m3(fminf(fmaxf(v * inv, -448.0f), 448.0f)) * scale);
+}
+
 __device__ __forceinline__ float WaveSum(float v) {
 #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o, 32);
@@ -360,10 +374,10 @@ __device__ __forceinline__ std::size_t RowBytes(Fmt f, int k) {
 //
 // S > 1 splits each row's groups over S waves of the block (for few, long rows), summed in order through LDS.
 template <Fmt F, int T, int R, int U, int S>
-__global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
+__device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int sub = wave % S;
-  const int row0 = (blockIdx.x * (8 / S) + wave / S) * R;
+  const int row0 = (bx * (8 / S) + wave / S) * R;
   if constexpr (S == 1) {
     if (row0 >= a.m.n) return;
   }
@@ -448,6 +462,30 @@ __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
       for (int t = 0; t < T; ++t)
         if (t < tokens) Store(a, (out_row + t) * a.ldo + row0 + r, acc[r][t]);
     }
+  }
+}
+
+template <Fmt F, int T, int R, int U, int S>
+__global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
+  GemvBody<F, T, R, U, S>(a, blockIdx.x);
+}
+
+// Two one-token projections of the same x in one launch: blocks [0, nb1) compute a1, the rest a2.
+template <Fmt F1, Fmt F2>
+__global__ __launch_bounds__(256) void GemvPairKernel(GemvArgs a1, GemvArgs a2, int nb1) {
+  if (static_cast<int>(blockIdx.x) < nb1) GemvBody<F1, 1, 1, 1, 1>(a1, blockIdx.x);
+  else GemvBody<F2, 1, 1, 1, 1>(a2, blockIdx.x - nb1);
+}
+
+template <Fmt F1>
+void GemvPairF(const GemvArgs& a1, const GemvArgs& a2, hipStream_t stream) {
+  const int nb1 = (a1.m.n + 7) / 8, nb2 = (a2.m.n + 7) / 8;
+  const dim3 grid(nb1 + nb2);
+  switch (a2.m.fmt) {
+    case Fmt::kBf16: GemvPairKernel<F1, Fmt::kBf16><<<grid, 256, 0, stream>>>(a1, a2, nb1); break;
+    case Fmt::kQ8: GemvPairKernel<F1, Fmt::kQ8><<<grid, 256, 0, stream>>>(a1, a2, nb1); break;
+    case Fmt::kFp8: GemvPairKernel<F1, Fmt::kFp8><<<grid, 256, 0, stream>>>(a1, a2, nb1); break;
+    case Fmt::kFp4: GemvPairKernel<F1, Fmt::kFp4><<<grid, 256, 0, stream>>>(a1, a2, nb1); break;
   }
 }
 
@@ -736,6 +774,7 @@ __global__ void ActQuantKernel(const bf16* x, int ldx, int k, bf16* out, int ldo
 constexpr int kWidePer = 4;
 __global__ __launch_bounds__(1024) void WideReadKernel(const bf16* S, int streams, int D, const float* f,
                                                        const bf16* w, float eps, bf16* out) {
+#pragma clang fp contract(off)  // the reference's rounding: no FMA in residual reads/writes
   __shared__ float scratch[32];
   const int t = blockIdx.x;
   const bf16* s = S + static_cast<std::size_t>(t) * streams * D;
@@ -760,6 +799,7 @@ __global__ __launch_bounds__(1024) void WideReadKernel(const bf16* S, int stream
 }
 __global__ void WideWriteKernel(bf16* S, int streams, int D, const bf16* u, const bf16* u2, const float* ret,
                                 const float* wr) {
+#pragma clang fp contract(off)  // the reference's rounding: no FMA in residual reads/writes
   const int t = blockIdx.y;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= D) return;
@@ -767,6 +807,64 @@ __global__ void WideWriteKernel(bf16* S, int streams, int D, const bf16* u, cons
   if (u2) uv += Bf(u2[static_cast<std::size_t>(t) * D + i]);
   bf16* s = S + static_cast<std::size_t>(t) * streams * D;
   for (int j = 0; j < streams; ++j) s[j * D + i] = ToBf(Bf(s[j * D + i]) * ret[j] + uv * wr[j]);
+}
+
+// WideWrite then up to two WideReads of the updated streams, one block per row, values kept in registers.
+__global__ __launch_bounds__(1024) void WideStepKernel(WideStepArgs a) {
+#pragma clang fp contract(off)  // the reference's rounding: no FMA in residual reads/writes
+  __shared__ float scratch[32];
+  const int t = blockIdx.x, D = a.D, NS = a.streams;
+  bf16* s = a.S + static_cast<std::size_t>(t) * NS * D;
+  float v[kWidePer][kMaxStreams];
+#pragma unroll
+  for (int p = 0; p < kWidePer; ++p) {
+    const int i = threadIdx.x + p * blockDim.x;
+    if (i >= D) continue;
+    float uv = 0.0f;
+    if (a.u) {
+      uv = Bf(a.u[static_cast<std::size_t>(t) * D + i]);
+      if (a.u2) uv += Bf(a.u2[static_cast<std::size_t>(t) * D + i]);
+    }
+#pragma unroll
+    for (int j = 0; j < kMaxStreams; ++j) {
+      if (j >= NS) break;
+      float x = Bf(s[j * D + i]);
+      if (a.u) {
+        const bf16 h = ToBf(x * a.ret[j] + uv * a.wr[j]);
+        s[j * D + i] = h;
+        x = Bf(h);
+      }
+      v[p][j] = x;
+    }
+  }
+  for (int r = 0; r < a.reads; ++r) {
+    const WideOut& o = a.out[r];
+    float m[kWidePer];
+    float ss = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kWidePer; ++p) {
+      const int i = threadIdx.x + p * blockDim.x;
+      m[p] = 0.0f;
+      if (i < D) {
+#pragma unroll
+        for (int j = 0; j < kMaxStreams; ++j) {
+          if (j >= NS) break;
+          m[p] += v[p][j] * o.f[j];
+        }
+        m[p] = RoundBf(m[p]);
+        ss += m[p] * m[p];
+      }
+    }
+    const float rr = rsqrtf(BlockSum(ss, scratch) / static_cast<float>(D) + a.eps);
+#pragma unroll
+    for (int p = 0; p < kWidePer; ++p) {
+      const int i = threadIdx.x + p * blockDim.x;
+      if (i >= D) continue;  // wave-uniform: D and blockDim are multiples of 32
+      float y = RoundBf(m[p] * rr * Bf(o.w[i]));
+      if (o.quant) y = QuantLane(y);
+      o.out[static_cast<std::size_t>(t) * D + i] = ToBf(y);
+    }
+  }
 }
 
 __global__ void EmbedKernel(const bf16* emb, const std::int32_t* tokens, int streams, int D, bf16* S) {
@@ -1244,6 +1342,25 @@ void Gemv(const GemvArgs& in, hipStream_t stream) {
   LAUNCH_CHECK("Gemv");
 }
 
+void GemvPair(const GemvArgs& a1, const GemvArgs& a2, hipStream_t stream) {
+  const bool pair_ok = a1.tokens == 1 && a2.tokens == 1 && !a1.m.experts && !a2.m.experts && !a1.act_quant &&
+                       !a2.act_quant && a1.m.k % 32 == 0 && a2.m.k % 32 == 0 && a1.m.k / 32 < 128 &&
+                       a2.m.k / 32 < 128 && a1.m.k / 32 >= 32 && a2.m.k / 32 >= 32 &&
+                       std::getenv("NEMOCHONK_GEMV_REF") == nullptr;
+  if (!pair_ok) {  // shapes where the tuned single launches differ from R=U=S=1
+    Gemv(a1, stream);
+    Gemv(a2, stream);
+    return;
+  }
+  switch (a1.m.fmt) {
+    case Fmt::kBf16: GemvPairF<Fmt::kBf16>(a1, a2, stream); break;
+    case Fmt::kQ8: GemvPairF<Fmt::kQ8>(a1, a2, stream); break;
+    case Fmt::kFp8: GemvPairF<Fmt::kFp8>(a1, a2, stream); break;
+    case Fmt::kFp4: GemvPairF<Fmt::kFp4>(a1, a2, stream); break;
+  }
+  LAUNCH_CHECK("GemvPair");
+}
+
 void GemvTune(int rows_per_wave, int groups_per_step, int waves_per_row) {
   g_tune_r = rows_per_wave;
   g_tune_u = groups_per_step;
@@ -1293,6 +1410,14 @@ void WideRead(const bf16* S, int T, int streams, int D, const float* f, const bf
   const int threads = std::min(1024, ((D + kWidePer - 1) / kWidePer + 31) / 32 * 32);
   WideReadKernel<<<T, threads, 0, stream>>>(S, streams, D, f, w, eps, out);
   LAUNCH_CHECK("WideRead");
+}
+
+void WideStep(const WideStepArgs& a, int T, hipStream_t stream) {
+  if (a.D > 1024 * kWidePer || a.D % 32 != 0 || a.streams > kMaxStreams || a.reads > 2)
+    throw std::invalid_argument("WideStep: shape");
+  const int threads = std::min(1024, ((a.D + kWidePer - 1) / kWidePer + 31) / 32 * 32);
+  WideStepKernel<<<T, threads, 0, stream>>>(a);
+  LAUNCH_CHECK("WideStep");
 }
 
 void WideWrite(bf16* S, int T, int streams, int D, const bf16* u, const bf16* u2, const float* ret, const float* wr,

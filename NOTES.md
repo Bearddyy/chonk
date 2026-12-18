@@ -577,3 +577,23 @@ Not applicable: Huffman BF16 (lossless vs BF16, larger than our Q8), their prefi
 - Server bench_depth (2 x interleaved): greedy depth 0 53.9 -> 56.2, 16K 54.6 -> 56.6; sampled depth 0
   46.0 -> 49.5 tok/s (host sampler skips -inf rows too). Copy-chat greedy reply identical (same sha).
 - api_test 5/5, cache_test 10/10, no WARN/ERROR. NEMOCHONK_SCREEN=0 disables.
+
+### Speculation inside tool calls (2026-12-18, commit 41ad10f)
+- Verify rows now get SelectNext's in-call framing (kEndCall 999 <- EOS logit, kNextCall 998 <- [TOOL_CALLS]
+  logit, eos/tool_calls masked; saved values restored on the kept row). Drafts truncate at 998/999.
+- ref/tool_exact.py (write-file call): greedy 34.4 -> 60.4 tok/s, identical sha 6d03cb81bd8c; sampled
+  33.5 -> ~54 tok/s, valid JSON calls. api_test 5/5, cache_test 10/10.
+
+### pi coding-harness benchmark (2026-12-18, pibench/, gitignored)
+- ~/.pi/agent/models.json: added general-nemochonk-nano to the llama-swap provider (backup
+  models.json.bak.20261218-nemochonk). Run: `cd pibench && ./run.sh MODEL DIR` (warm, wait GPU < 60 C,
+  `pi -p --mode json`), `python3 analyze.py DIR`, `python3 calc_check.py <cli>` (21 cases).
+- Prompt (pibench/prompt.txt): CLI calculator, + - * / ! ( ) ^, ASCII art, free design, verify before done.
+- NemoChonk run 1 (pre-41ad10f): 246.5 s, 7 turns, 9577 out tokens, 39.5 tok/s, 21/21.
+- NemoChonk run 2 (41ad10f): 188.7 s, 5 turns (bash 2, write 3), 9249 out (4990 reasoning), 51.6 tok/s,
+  max ctx 11.5K, 21/21; ASCII banner misspelled ("SANTE").
+- Qwen3.8 Flash Next (llama-swap, gufo-runtime 0.36.0): 624.2 s, 27 turns (bash 14, write 3, edit 10,
+  3 tool errors), 32334 out (12538 reasoning), 53.0 tok/s, max ctx 38.7K; 18/21 by the checker, but the 3
+  "fails" are its "2.5 = 5/2" format and "" -> no output rc 0, so effectively 20-21/21. Much bigger
+  program (exact fractions, 38 tests, 7000-case fuzz, keypad + correct "CHONK" banner).
+- max tokens: our gufo serve defaults --max-tokens -1 (unlimited); pi sends 32768; no length cuts seen.

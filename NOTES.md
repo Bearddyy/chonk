@@ -433,3 +433,17 @@ Tokens are identical to plain greedy in all four runs.
 - Possible next steps:
   - Device-side greedy verify when no logprobs are requested.
   - A conditional third draft (sync after draft 2, continue only if the cumulative probability is high).
+
+### Long context: 549K needle (2026-12-18)
+- Server -c 1048576, needle_test.py --sizes 500000 --depths 0.5: PASS, 548,947 prompt tokens.
+- Prefill: 604 tok/s average, 15.2 min. Decode at that depth: 44.3 tok/s (MTP 2 drafts, conf 0.45).
+- GPU during the prefill: peak 90 C, 119 W, clock 2.64-2.67 GHz (no real throttling). Log: build/thermal_512k.log.
+- A 1M prompt is untested. Prefill slows with depth, so expect roughly 40+ min at 1M (estimate).
+
+### Stage 10: deploy files (2026-12-18), not installed or enabled
+- deploy/pin.sh: copies build/nc/gufo to dist/gufo (gitignored).
+- deploy/nemochonk.sh: podman, nixos/nix with the chonk-nix volume read-only, weights read-only, host port 127.0.0.1:8095. CONTEXT defaults to 1048576.
+- deploy/nemochonk.service: systemd user unit wrapping nemochonk.sh.
+- deploy/llama-swap-nemochonk.yaml: an entry in the same style as the user's gufo flash entries.
+- Tested: pin, then nemochonk.sh with CONTEXT=65536. /health returned 200 after ~28 s, ss shows 127.0.0.1:8095 only, chat completion OK, podman stop OK.
+- Model id: NemoChonk-Nano-95B-A7B-Preview.

@@ -1,0 +1,17 @@
+# systemd user unit. Install: ln -s /home/dan/repos/chonk/deploy/nemochonk.service ~/.config/systemd/user/
+# then: systemctl --user daemon-reload; systemctl --user start nemochonk   (stop: systemctl --user stop nemochonk)
+# It uses ~60 GB of memory while running: stop it (or llama-swap's model) before loading another large model.
+[Unit]
+Description=NemoChonk on gufo (podman), OpenAI API on 127.0.0.1:8095
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/dan/repos/chonk/deploy/nemochonk.sh
+ExecStop=/usr/bin/podman stop -t 30 nemochonk
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target

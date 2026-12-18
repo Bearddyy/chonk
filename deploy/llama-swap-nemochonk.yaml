@@ -1,0 +1,17 @@
+# Entry for ~/repos/llama-swap/config.yaml (under models:), same pattern as the gufo flash entries.
+# llama-swap then loads NemoChonk on demand and unloads it for other models.
+  "nemochonk-nano":
+    name: "Mistral 5 Nano Preview (NemoChonk) — gufo + nemochonk extension (podman), MTP, 1M context"
+    proxy: "http://127.0.0.1:${PORT}"
+    checkEndpoint: /health
+    cmdStop: podman stop nemochonk-swap
+    cmd: |
+      podman run --rm --replace --name nemochonk-swap
+      --device /dev/kfd --device /dev/dri --group-add keep-groups
+      --ulimit memlock=-1
+      -p 127.0.0.1:${PORT}:8080
+      -v chonk-nix:/nix:ro
+      -v /home/dan/repos/chonk/dist:/dist:ro
+      -v /home/dan/repos/chonk/weights:/weights:ro
+      docker.io/nixos/nix:latest
+      /dist/gufo serve llm -m /weights -i 0.0.0.0 -p 8080 -c 1048576 -j 1

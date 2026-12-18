@@ -597,3 +597,41 @@ Not applicable: Huffman BF16 (lossless vs BF16, larger than our Q8), their prefi
   "fails" are its "2.5 = 5/2" format and "" -> no output rc 0, so effectively 20-21/21. Much bigger
   program (exact fractions, 38 tests, 7000-case fuzz, keypad + correct "CHONK" banner).
 - max tokens: our gufo serve defaults --max-tokens -1 (unlimited); pi sends 32768; no length cuts seen.
+
+## Multiple sessions (2026-12-18, measured; ref/concurrency_bench.py, build/mem_probe.sh)
+- gufo `--sessions N` with our runner (plan kSerial, width 1): seats run one after another. 128K, greedy, 384
+  tokens each: aggregate 53.1 / 52.9 / 56.1 tok/s at 1 / 2 / 4 simultaneous requests (no throughput gain).
+- Memory (gpu_device_used at load): 1 x 128K 56.2 GB; 4 x 128K 59.3 GB; 8 x 512K 80.3 GB (host available 41 GB).
+  Per seat ~6 KB per context token (9 DSA slots x 660 B) + ~30 MB GDP state; weights + scratch ~55 GB; the
+  vision encoder adds 3.3 GB. Estimated fits (~50-55 GB for seats): 1M ~7-8, 512K ~15, 256K ~30, 128K ~50.
+- Batched decode (one pass for all seats) would need a multi-session Chunk (shared GEMV/experts over rows of
+  several sessions, per-session GDP/DSA) and gufo DecodeBatch. Estimate from verify costs (31 ms + ~5 ms per extra
+  row): ~55 / 85 / 115 tok/s aggregate at 2 / 4 / 8 seats on short contexts (libosmos reports 53.9 / 86.3 /
+  115.6 plain). Not implemented; about a day of work.
+
+## Vision (2026-12-18, commits 18861cd, a8a1f96)
+- Reference: vLLM pixtral.py as wrapped by mistral_large5 (tanh GELU adapter, pre-projector RMSNorm with the text
+  norm_eps), mistral-common ImageEncoder (cv2 INTER_AREA to 28-px cells, longest side <= 1540, CLIP mean/std).
+  ref/pixtral_ref.py (torch CPU, f32 or bf16) writes tokens/pixels/embeds; ref/vision_compare.py compares.
+- vision_prep.cpp: decode (gufo DecodeImageRgba), alpha over white (PIL blend), OpenCV INTER_AREA port (fast
+  integer, area table, upscale branch), normalize. ref/prep_test.py: 7/7 cases bit-identical to mistral-common.
+- Engine::EncodeImage: 30 layers BF16 weights on our WMMA GEMM (patch conv as [2048][640] padded), f32 residual,
+  2-D RoPE table in f32, VisionAttention (64-query blocks, K/V staged in LDS, exp2 online softmax, P hi+lo),
+  patch merger, adapter. Accuracy vs the f32 reference: layer 20 rel 0.013 (bf16 reference 0.021); final rows
+  mean cos 0.993, rel 0.092 (bf16 reference vs f32: 0.090); a few background rows are chaotic in both.
+- Timing (probe): 448x336 0.2 s; 1008x700 1.2 s; 1540x1176 4.8 s; 1540x1540 7.5 s (attention 5.6 s of it;
+  first version 46 s). Server: a 1540x1540 image prefill 9.7 s (3100 tokens).
+- Prompts: chat_format renders image chunks as mistral-common v15 (text merged, image flushes, a single trailing
+  image moves first); [IMG]*cols+[IMG_BREAK] per row, last [IMG_END]. ref/vision_render_test.py: 5/5 identical.
+- Runner: PromptTokens context carries images (position, prepared pixels) and cache identities per prefix;
+  Prefill encodes on first use (scheduler thread), 512 MB LRU of encoder rows by pixel digest; image rows replace
+  the [IMG] embeddings in the trunk and the MTP rows. supports_vision = engine has the encoder
+  (NEMOCHONK_VISION=0 skips loading it). Images only in user messages (v15 rejects others).
+- Tests: vision_cache_test PASS (follow-up turn restores 233 cached tokens and answers from the image; another
+  image is not confused), api_test 5/5, cache_test 10/10, no WARN/ERROR; decode unchanged (57.2/57.3 tok/s
+  greedy at 0/16K). llama-swap capabilities in: [text, image]; pi model input ["text","image"] (backups
+  *.bak.20261218-vision). Pinned a8a1f96.
+- Open: vision attention is ~10 TFLOPS (could go 2-3x with larger tiles); image detail "low" is ignored.
+
+## GitHub
+- Pushed to git@github.com:Bearddyy/chonk (public; user created it), branch master.

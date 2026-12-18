@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -125,6 +127,30 @@ class State final : public ext::TextRunnerState {
   gufo::cache::Slot* slot_;
 };
 
+// NEMOCHONK_STEP_PROF=1: per-step timing of DecodeStep (draft, verify, commit, the rest inside it) and of the time
+// between steps (gufo's loop outside the runner); a line every 64 steps (stderr).
+struct StepProf {
+  using Clock = std::chrono::steady_clock;
+  bool on = [] { const char* v = std::getenv("NEMOCHONK_STEP_PROF"); return v && *v == '1'; }();
+  Clock::time_point last{};
+  double outside{}, draft{}, verify{}, commit{}, inside{};
+  int steps{}, tokens{};
+  static double Ms(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  }
+  void Report(int pos) {
+    if (++steps < 64) return;
+    std::fprintf(stderr, "[step_prof] pos %d steps %d tok %d | per step ms: outside %.2f draft %.2f verify %.2f "
+                 "commit %.2f other %.2f\n", pos, steps, tokens, outside / steps, draft / steps, verify / steps,
+                 commit / steps, (inside - draft - verify - commit) / steps);
+    outside = draft = verify = commit = inside = 0;
+    steps = tokens = 0;
+  }
+};
+StepProf& Prof() {
+  static StepProf p;
+  return p;
+}
 State& Get(ext::TextRunnerState& state) { return dynamic_cast<State&>(state); }
 const State& Get(const ext::TextRunnerState& state) { return dynamic_cast<const State&>(state); }
 
@@ -342,6 +368,10 @@ class Runner final : public ext::HipTextModelRunner {
     s.history.assign(prompt.begin(), prompt.begin() + offset + count);
     s.history_ok = true;
     s.ResetCopies();
+    if (Prof().on) {
+      Prof().last = StepProf::Clock::now();
+      if (last) std::fprintf(stderr, "[step_prof] prefill done at pos %d\n", s.session->pos);
+    }
     return {count, last};
   }
   ext::TextDecodeSelection SelectNext(ext::TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -394,6 +424,13 @@ class Runner final : public ext::HipTextModelRunner {
                                  sampling::SamplerState& sampler) const override {
     auto& s = Get(state);
     Session& ss = *s.session;
+    auto& prof = Prof();
+    const auto p_enter = StepProf::Clock::now();
+    if (prof.on && prof.last != StepProf::Clock::time_point{}) {
+      const double gap = StepProf::Ms(prof.last, p_enter);
+      if (gap >= 3) std::fprintf(stderr, "[step_prof] gap %.1f ms before step at pos %d\n", gap, ss.pos);
+      if (gap < 1000) prof.outside += gap;
+    }
     const int room = ss.capacity - ss.pos;
     // Speculation runs inside tool calls too (their arguments, e.g. written files, are much of an agent's output):
     // verify rows get SelectNext's call framing (kEndCall / kNextCall carry EOS / [TOOL_CALLS]).
@@ -450,6 +487,7 @@ class Runner final : public ext::HipTextModelRunner {
     }
     std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
     std::array<float, Engine::kMaxVerify> probs{};
+    const auto p_d0 = StepProf::Clock::now();
     if (copies) {
       // a copied proposal is a point mass: accepted with the target's probability of it
     } else if (greedy) {
@@ -475,7 +513,9 @@ class Runner final : public ext::HipTextModelRunner {
     const int T = m + 1;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
     const double margin = HeadMargin(work);
+    const auto p_v0 = StepProf::Clock::now();
     engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data(), margin);
+    const auto p_v1 = StepProf::Clock::now();
     constexpr float kMasked = -std::numeric_limits<float>::infinity();
     int accepted = 0;
     const bool in_call = s.in_call;  // constant in the loop: a call opening ends the step
@@ -536,7 +576,9 @@ class Runner final : public ext::HipTextModelRunner {
         break;
       }
     }
+    const auto p_c0 = StepProf::Clock::now();
     engine_->Commit(ss, accepted + 1);
+    const auto p_c1 = StepProf::Clock::now();
     if (accepted < framed) {  // SelectNext applies the framing to the raw row
       float* row = s.verify_logits.data() + accepted * vocab;
       row[ctl_.eos] = saved[accepted].first;
@@ -565,6 +607,15 @@ class Runner final : public ext::HipTextModelRunner {
     step.draft_rounds = 1;
     step.draft_tokens = static_cast<std::size_t>(m);
     step.draft_accepted_tokens = static_cast<std::size_t>(accepted);
+    if (prof.on) {
+      prof.last = StepProf::Clock::now();
+      prof.draft += StepProf::Ms(p_d0, p_v0);
+      prof.verify += StepProf::Ms(p_v0, p_v1);
+      prof.commit += StepProf::Ms(p_c0, p_c1);
+      prof.inside += StepProf::Ms(p_enter, prof.last);
+      prof.tokens += accepted + 1;
+      prof.Report(ss.pos);
+    }
     return step;
   }
   std::size_t CheckpointPosition(const ext::TextRunnerState& state) const override {

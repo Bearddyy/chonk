@@ -635,3 +635,19 @@ Not applicable: Huffman BF16 (lossless vs BF16, larger than our Q8), their prefi
 
 ## GitHub
 - Pushed to git@github.com:Bearddyy/chonk (public; user created it), branch master.
+
+## Single-stream decode headroom (2026-12-18, measured)
+User asked to work the open single-stream speed-ups, biggest first. Findings (they change the earlier estimates):
+- **Server slowdown at depth: gone.** 549K needle now decodes at 45.3 tok/s (was 38.3); `NEMOCHONK_STEP_PROF=1`
+  (new, runner) shows ~0 ms between steps outside the runner, at 128K and 549K. One-time gap of 8-150 ms between
+  the last prefill pass and the first decode step (153 ms at 549K); not chased.
+- Server step at depth 0 (`STEP_PROF`): draft 2.0 ms, verify 35.4, commit 0.13, other 0.08, outside 0.05.
+- Server kernel trace (`build/serve_prof.sh`, rocprofv3 on gufo serve; `build/decode_idle.py`): per round
+  span 40.5 ms, GPU busy 38.5, gaps <=10 us 1.76 ms (878 kernels/round), host round trips (>10 us gaps) 0.28 ms.
+  So removing host round trips (old item 3 / "device-side greedy") can win <1%; fewer launches ~1-2 ms (3-4%).
+- Peak streaming read (`build/bw/bw.hip`, 2 GiB, 2560x512 threads, 8 x uint4 in flight): 239 GB/s
+  (non-temporal loads no better). Big decode GEMVs run at ~225-230 GB/s, experts ~210 effective: ~5% headroom.
+- Extra verified row (rc_t1 vs rc_t3, `build/rowcost.sh`): experts 4.5 -> 11.3 ms per round (distinct experts),
+  dense GEMV +2 ms, rest small. Expert reads are the row cost; grouping was already tried (rejected above).
+- Conclusion: lossless single-stream decode is within ~5-8% of this box's limit for these bytes. Remaining:
+  kernel fusion (ActQuant 128/round, GemvPair for T>1 saves ~60 launches, router/combine), indexer at depth.

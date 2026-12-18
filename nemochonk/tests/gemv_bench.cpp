@@ -163,6 +163,10 @@ int main(int argc, char** argv) {
         Check(hipMalloc(&sb.list, static_cast<std::size_t>(sb.stored_rows) * (pos0 + T) * 4), "m");
         Check(hipMalloc(&sb.list_count, static_cast<std::size_t>(sb.stored_rows) * 4), "m");
         Check(hipMemset(sb.list_count, 0, static_cast<std::size_t>(sb.stored_rows) * 4), "z");
+        if (!std::getenv("IDX_NO_PAIRS")) {
+          Check(hipMalloc(&sb.list2_count, static_cast<std::size_t>(sb.stored_rows) * 4), "m");
+          Check(hipMemset(sb.list2_count, 0, static_cast<std::size_t>(sb.stored_rows) * 4), "z");
+        }
       }
       std::int32_t* sel2;
       Check(hipMalloc(&sel2, static_cast<std::size_t>(T) * topk * 4), "m");

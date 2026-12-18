@@ -824,8 +824,8 @@ Scratch* GetScratch(const Config& c, int capacity) {
   }
   s->ISCORES = f(static_cast<std::size_t>(s->istored_rows) * capacity);
   s->ILIST = u(static_cast<std::size_t>(s->istored_rows) * capacity);
-  s->ILCOUNT = u(s->istored_rows);
-  Check(hipMemset(s->ILCOUNT, 0, s->istored_rows * 4), "scratch");
+  s->ILCOUNT = u(2 * static_cast<std::size_t>(s->istored_rows));  // list counts, then pair counts
+  Check(hipMemset(s->ILCOUNT, 0, 2 * static_cast<std::size_t>(s->istored_rows) * 4), "scratch");
   s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(D);
   s->IMG = b(T * D);
   s->IMGPOS = static_cast<std::int32_t*>(s->mem.Get(T * 4));
@@ -1142,6 +1142,11 @@ struct PassOps {
     ia.stored_rows = x->istored_rows;
     ia.list = x->ILIST;
     ia.list_count = x->ILCOUNT;
+    static const bool pairs = [] {  // NEMOCHONK_IDX_PAIRS=0: digits 3 and the emit read the whole list
+      const char* e = std::getenv("NEMOCHONK_IDX_PAIRS");
+      return !(e && *e == '0');
+    }();
+    if (pairs) ia.list2_count = x->ILCOUNT + x->istored_rows;
     gpu::IndexerTopK(ia, st);
     gpu::AttnRowsArgs ar{};
     ar.q = x->QKV;

@@ -229,6 +229,10 @@ struct IdxArgs {
   // emit read only the list. Same selections.
   std::uint32_t* list = nullptr;
   std::uint32_t* list_count = nullptr;
+  // Optional with list: [stored rows] u32 (zero; left zero). The digit-2 pass then copies the keys tied on 16 bits,
+  // as (index, key) pairs, into the row's list space after its list (when it fits), and digit 3 and the emit read
+  // only those pairs. Same selections.
+  std::uint32_t* list2_count = nullptr;
 };
 inline constexpr int kIdxStoredRows = 64;
 void IndexerTopK(const IdxArgs& a, hipStream_t stream);

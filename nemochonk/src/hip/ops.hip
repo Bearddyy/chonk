@@ -1841,7 +1841,8 @@ __global__ __launch_bounds__(128) void IdxPassKernel(IdxArgs a) {
 #pragma clang fp contract(off)
   __shared__ std::uint32_t hist[kIdxTok][128];  // 256 u16 bins per row, packed in pairs
   const int lane = threadIdx.x & 31, kg = threadIdx.x >> 5;
-  const int n0 = blockIdx.x * kIdxKeys, t0 = blockIdx.y * kIdxTok;
+  // Grid (row tiles, key tiles): the row tiles of one key tile run together, so its keys are read from DRAM once.
+  const int n0 = blockIdx.y * kIdxKeys, t0 = blockIdx.x * kIdxTok;
   const int last_t = min(t0 + kIdxTok, a.T) - 1;
   if (n0 > a.pos0 + last_t) return;               // every key is in the future of every row
   if (a.pos0 + last_t + 1 <= a.topk) return;       // no row of the tile needs selection
@@ -2712,7 +2713,7 @@ std::size_t AttentionScratchFloats(int count, int H, int D) {
 
 void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
   if (a.T <= 0 || a.pos0 + a.T <= a.topk) return;  // every row attends densely
-  const dim3 grid((a.pos0 + a.T + kIdxKeys - 1) / kIdxKeys, (a.T + kIdxTok - 1) / kIdxTok);
+  const dim3 grid((a.T + kIdxTok - 1) / kIdxTok, (a.pos0 + a.T + kIdxKeys - 1) / kIdxKeys);
   if (a.debug_scores) {
     IdxPassKernel<IdxMode::kScores><<<grid, 128, 0, stream>>>(a);
     return;
@@ -2723,7 +2724,7 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
     return e ? std::atoi(e) : kIdxStoredRows;
   }();
   const auto stored_pass = [&](const IdxArgs& b) {
-    const dim3 g((b.pos0 + b.T + kIdxKeys - 1) / kIdxKeys, (b.T + kIdxTok - 1) / kIdxTok);
+    const dim3 g((b.T + kIdxTok - 1) / kIdxTok, (b.pos0 + b.T + kIdxKeys - 1) / kIdxKeys);
     const int sb = (b.T + 7) / 8;
     const dim3 sg((b.pos0 + b.T + kIdxScoreChunk - 1) / kIdxScoreChunk, b.T);
     static const bool use_list = [] {

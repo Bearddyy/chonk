@@ -100,6 +100,153 @@ int main(int argc, char** argv) {
       {"gdp qkvz q8 T4", Fmt::kQ8, 18432, 3072, 0, 4, false},
       {"shared w1 fp8 T4", Fmt::kFp8, 4096, 3072, 0, 4, true},
   };
+  if (argc > 1 && !std::strcmp(argv[1], "--idx")) {
+    // Batched indexer top-k against the per-row IndexerScores + TopK, on random FP8 data.
+    const int T = argc > 2 ? std::atoi(argv[2]) : 64, pos0 = argc > 3 ? std::atoi(argv[3]) : 6000, topk = 2048;
+    const int N = pos0 + T, words = (N + 31) / 32;
+    std::mt19937 r2(11);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto e4m3 = [](float v) {  // round to an E4M3 value (|v| < 448)
+      if (v == 0.0f) return 0.0f;
+      const float a = std::fabs(v);
+      int e;
+      std::frexp(a, &e);
+      const float step = std::ldexp(1.0f, std::max(e - 4, -9));
+      return std::copysign(std::nearbyint(a / step) * step, v);
+    };
+    std::vector<float> q(T * 512), we(T * 4), ks(N);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(N) * 128);
+    for (auto& v : q) v = e4m3(nd(r2) * 60.0f);
+    for (auto& v : we) v = 0.01f * nd(r2);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& b : codes) {
+      int v = byte(r2);
+      if ((v & 0x7F) == 0x7F) v &= 0xFE;
+      b = static_cast<std::uint8_t>(v);
+    }
+    for (int n = 0; n < N; ++n) ks[n] = std::ldexp(1.0f, -(r2() % 4) - 6);
+    auto up = [](const void* h, std::size_t n) {
+      void* d;
+      Check(hipMalloc(&d, n), "malloc");
+      Check(hipMemcpy(d, h, n, hipMemcpyHostToDevice), "copy");
+      return d;
+    };
+    float* dq = static_cast<float*>(up(q.data(), q.size() * 4));
+    float* dw = static_cast<float*>(up(we.data(), we.size() * 4));
+    float* dks = static_cast<float*>(up(ks.data(), ks.size() * 4));
+    std::uint8_t* dc = static_cast<std::uint8_t*>(up(codes.data(), codes.size()));
+    std::vector<std::uint16_t> q16(q.size());
+    for (std::size_t i = 0; i < q.size(); ++i) {
+      const _Float16 h = static_cast<_Float16>(q[i]);
+      std::memcpy(&q16[i], &h, 2);
+    }
+    std::uint16_t* dq16 = static_cast<std::uint16_t*>(up(q16.data(), q16.size() * 2));
+    std::uint32_t *hist, *pre, *need, *ab, *ti;
+    Check(hipMalloc(&hist, T * 256 * 4), "m");
+    Check(hipMalloc(&pre, T * 4), "m");
+    Check(hipMalloc(&need, T * 4), "m");
+    Check(hipMalloc(&ab, static_cast<std::size_t>(T) * words * 4), "m");
+    Check(hipMalloc(&ti, static_cast<std::size_t>(T) * words * 4), "m");
+    Check(hipMemset(hist, 0, T * 256 * 4), "z");
+    Check(hipMemset(ab, 0, static_cast<std::size_t>(T) * words * 4), "z");
+    Check(hipMemset(ti, 0, static_cast<std::size_t>(T) * words * 4), "z");
+    std::int32_t* sel;
+    Check(hipMalloc(&sel, static_cast<std::size_t>(T) * topk * 4), "m");
+    gpu::IdxArgs ia{dq, dq16, dw, dc, dks, T, pos0, topk, hist, pre, need, ab, ti, words, sel};
+    gpu::IndexerTopK(ia, st);
+    Check(hipStreamSynchronize(st), "sync");
+    hipEvent_t e0, e1;
+    Check(hipEventCreate(&e0), "e");
+    Check(hipEventCreate(&e1), "e");
+    Check(hipEventRecord(e0, st), "e");
+    for (int it = 0; it < 10; ++it) gpu::IndexerTopK(ia, st);
+    Check(hipEventRecord(e1, st), "e");
+    Check(hipEventSynchronize(e1), "e");
+    float ms = 0;
+    Check(hipEventElapsedTime(&ms, e0, e1), "e");
+    std::vector<std::int32_t> hs(static_cast<std::size_t>(T) * topk);
+    Check(hipMemcpy(hs.data(), sel, hs.size() * 4, hipMemcpyDeviceToHost), "copy");
+    float* sc;
+    Check(hipMalloc(&sc, N * 4), "m");
+    float* dbg;
+    Check(hipMalloc(&dbg, static_cast<std::size_t>(T) * N * 4), "m");
+    {
+      gpu::IdxArgs db = ia;
+      db.debug_scores = dbg;
+      gpu::IndexerTopK(db, st);
+      Check(hipStreamSynchronize(st), "sync");
+    }
+    std::vector<float> hdbg(static_cast<std::size_t>(T) * N);
+    Check(hipMemcpy(hdbg.data(), dbg, hdbg.size() * 4, hipMemcpyDeviceToHost), "copy");
+    {
+      gpu::IndexerTopK(ia, st);
+      Check(hipStreamSynchronize(st), "sync");
+      std::vector<std::uint32_t> hp(T), hn(T);
+      Check(hipMemcpy(hp.data(), pre, T * 4, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(hn.data(), need, T * 4, hipMemcpyDeviceToHost), "copy");
+      for (int t = 0; t < T; ++t) {
+        const int ctx = pos0 + t + 1;
+        std::vector<std::uint32_t> keys(ctx);
+        for (int n = 0; n < ctx; ++n) {
+          std::uint32_t b;
+          std::memcpy(&b, &hdbg[static_cast<std::size_t>(t) * N + n], 4);
+          keys[n] = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        }
+        std::vector<std::uint32_t> sk = keys;
+        std::sort(sk.begin(), sk.end(), std::greater<std::uint32_t>());
+        const std::uint32_t thr = sk[topk - 1];
+        int gt = 0;
+        for (auto k : keys) gt += k > thr;
+        const std::uint32_t nd = topk - gt;
+        if ((thr != hp[t] || nd != hn[t]) && std::getenv("IDX_VERBOSE"))
+          std::printf("  row %d: host thr %08x need %u, device %08x need %u\n", t, thr, nd, hp[t], hn[t]);
+      }
+    }
+    std::int32_t* osel;
+    Check(hipMalloc(&osel, topk * 4), "m");
+    long mism = 0, unsorted = 0, near = 0;
+    for (int t = 0; t < T; ++t) {
+      const int ctx = pos0 + t + 1;
+      gpu::IndexerScores(dq + t * 512, dw + t * 4, 4, 128, dc, dks, ctx, sc, st);
+      std::vector<float> hsc(ctx);
+      Check(hipMemcpy(hsc.data(), sc, ctx * 4, hipMemcpyDeviceToHost), "copy");
+      std::vector<float> sorted = hsc;
+      std::nth_element(sorted.begin(), sorted.begin() + (topk - 1), sorted.end(), std::greater<float>());
+      const float thr = sorted[topk - 1];
+      std::vector<char> in(ctx, 0);
+      for (int i = 0; i < topk; ++i) {
+        const int n = hs[static_cast<std::size_t>(t) * topk + i];
+        if (i && n <= hs[static_cast<std::size_t>(t) * topk + i - 1]) ++unsorted;
+        if (n >= 0 && n < ctx) in[n] = 1;
+      }
+      {
+        double md = 0, mr = 0;
+        int worst = -1;
+        for (int n = 0; n < ctx; ++n) {
+          const double d = std::fabs(hdbg[static_cast<std::size_t>(t) * N + n] - hsc[n]);
+          if (d > md) md = d, worst = n;
+          mr = std::max(mr, static_cast<double>(std::fabs(hsc[n])));
+        }
+        if (std::getenv("IDX_VERBOSE") && md > 1e-4 * mr)
+          std::printf("  row %d: score maxdiff %.3g (max %.3g) at key %d: wmma %.6g scalar %.6g\n", t, md, mr, worst,
+                      hdbg[static_cast<std::size_t>(t) * N + worst], hsc[worst]);
+      }
+      long rowbad = 0;
+      for (int n = 0; n < ctx; ++n) rowbad += in[n] && hsc[n] < thr;
+      if (rowbad && std::getenv("IDX_VERBOSE")) std::printf("  row %d: %ld below threshold\n", t, rowbad);
+      for (int n = 0; n < ctx; ++n) {
+        const bool should = hsc[n] > thr;
+        if (in[n] && hsc[n] < thr) {
+          ++mism;
+          if (std::fabs(hsc[n] - thr) <= 1e-5f * std::fabs(thr) + 1e-6f) ++near;
+        }
+        (void)should;
+      }
+    }
+    std::printf("T=%d pos0=%d: %.2f ms per call; picks below the scalar top-k threshold: %ld (%ld within 1e-5 rel); "
+                "unsorted %ld\n", T, pos0, ms / 10, mism, near, unsorted);
+    return 0;
+  }
   if (argc > 1 && !std::strcmp(argv[1], "--wide")) {
     // WideStep (write + 2 reads) against WideWrite + WideRead x2, byte for byte.
     const int T = 3, NS = 3, D = 3072;

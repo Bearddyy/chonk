@@ -160,7 +160,7 @@ void KvStore(const bf16* x, int ldx, int T, int D, std::uint8_t* codes, float* s
              hipStream_t stream);
 // Indexer query: q [T][H][Di] bf16 -> q8 f32 values and per-head weight w_eff = bf16 w * q_scale * wscale.
 void IndexerQuery(const bf16* q, int ldq, const bf16* w, int ldw, int T, int H, int Di, float wscale, float* q8,
-                  float* w_eff, hipStream_t stream);
+                  float* w_eff, std::uint16_t* q16 /*f16 copy, may be null*/, hipStream_t stream);
 // Indexer key: bf16 [T][Di] (already LayerNorm'd) -> ue8m0 FP8 codes + scale into the cache at pos0.
 void IndexerKeyStore(const bf16* k, int ldk, int T, int Di, std::uint8_t* codes, float* scales, int pos0,
                      hipStream_t stream);
@@ -185,6 +185,44 @@ struct AttnArgs {
 };
 void SparseAttention(const AttnArgs& a, hipStream_t stream);
 std::size_t AttentionScratchFloats(int count, int H, int D);
+
+// Batched DSA for T rows at positions pos0..pos0+T-1 (prefill and decode). Rows with ctx <= topk attend to all
+// keys; the others to the topk keys of largest indexer score (exact top-k of the scores, ascending indices,
+// ties to the lowest index).
+struct IdxArgs {
+  const float* q8;              // [T][4][128] E4M3-valued queries (unused by the batched kernels)
+  const std::uint16_t* q16;     // the same as f16 bits
+  const float* w_eff;           // [T][4]
+  const std::uint8_t* codes;    // [keys][128]
+  const float* scales;          // [keys]
+  int T, pos0, topk;
+  std::uint32_t* hist;          // [T][256], zero; left zero
+  std::uint32_t* prefix;        // [T]
+  std::uint32_t* need;          // [T]
+  std::uint32_t* above;         // [T][words], zero; left zero
+  std::uint32_t* ties;          // [T][words], zero; left zero
+  int words;                    // >= ceil((pos0 + T) / 32)
+  std::int32_t* sel;            // [T][topk]
+  float* debug_scores = nullptr;  // tests: write scores [T][pos0 + T] instead of selecting
+};
+void IndexerTopK(const IdxArgs& a, hipStream_t stream);
+
+inline constexpr int kMaxAttnChunks = 16;  // topk <= 16 * 128
+struct AttnRowsArgs {
+  const bf16* q;  // [T][ldq], heads at h * D
+  int ldq;
+  int H, D, T, pos0, topk;
+  const std::uint8_t* kc;
+  const float* ks;
+  const std::uint8_t* vc;
+  const float* vs;
+  const std::int32_t* sel;  // [T][topk] (rows with ctx > topk)
+  float scale;
+  float* partial;           // [T][H][kMaxAttnChunks][D + 2]
+  bf16* out;                // [T][ldo]
+  int ldo;
+};
+void AttentionRows(const AttnRowsArgs& a, hipStream_t stream);
 
 // argmax of f32 logits [n] -> idx (int32, device).
 void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream);

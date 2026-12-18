@@ -499,6 +499,12 @@ struct Scratch {
   std::int32_t *IDS, *SEL, *TOK, *ARG, *ORDER, *NWORK;
   gpu::ExpertWork* WORK;
   std::uint32_t* TKS;
+  // batched DSA: indexer top-k state and attention partials
+  std::uint32_t *IHIST, *IPREFIX, *INEED, *IABOVE, *ITIES;
+  int iwords = 0;
+  std::int32_t* ISEL;
+  std::uint16_t* Q16;
+  float* APART;
   int capacity = 0;
 };
 
@@ -543,6 +549,17 @@ Scratch* GetScratch(const Config& c, int capacity) {
       s->mem.Get(sizeof(gpu::ExpertWork) * gpu::MaxExpertWork(static_cast<int>(slots), c.n_experts)));
   s->ARG = static_cast<std::int32_t*>(s->mem.Get(4));
   s->TKS = static_cast<std::uint32_t*>(s->mem.Get(4096));
+  s->iwords = (capacity + 31) / 32;
+  auto u = [&](std::size_t n) { return static_cast<std::uint32_t*>(s->mem.Get(n * 4)); };
+  s->IHIST = u(T * 256), s->IPREFIX = u(T), s->INEED = u(T);
+  s->IABOVE = u(T * s->iwords), s->ITIES = u(T * s->iwords);
+  Check(hipMemset(s->IHIST, 0, T * 256 * 4), "scratch");  // kernels leave these zero
+  Check(hipMemset(s->IABOVE, 0, T * s->iwords * 4), "scratch");
+  Check(hipMemset(s->ITIES, 0, T * s->iwords * 4), "scratch");
+  Check(hipDeviceSynchronize(), "scratch");
+  s->ISEL = static_cast<std::int32_t*>(s->mem.Get(T * c.idx_topk * 4));
+  s->Q16 = static_cast<std::uint16_t*>(s->mem.Get(T * c.idx_heads * c.idx_dim * 2));
+  s->APART = f(T * c.n_heads * gpu::kMaxAttnChunks * (c.head_dim + 2));
   return s.get();
 }
 }  // namespace
@@ -746,33 +763,42 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       gpu::IndexerKeyStore(x->KI, c.idx_dim, T, c.idx_dim, s.ic[slot], s.is[slot], pos0, st);
       const float wscale = 1.0f / std::sqrt(static_cast<float>(c.idx_dim)) / std::sqrt(static_cast<float>(c.idx_heads));
       gpu::IndexerQuery(x->QI, c.idx_heads * c.idx_dim, x->KW + c.idx_dim, kw, T, c.idx_heads, c.idx_dim, wscale,
-                        x->Q8, x->WEFF, st);
-      for (int t = 0; t < T; ++t) {
-        const int ctx = pos0 + t + 1;
-        gpu::AttnArgs aa{};
-        aa.q = x->QKV + static_cast<std::size_t>(t) * QKVW;
-        aa.H = c.n_heads;
-        aa.D = c.head_dim;
-        aa.kc = s.kc[slot];
-        aa.ks = s.ks[slot];
-        aa.vc = s.vc[slot];
-        aa.vs = s.vs[slot];
-        aa.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
-        aa.partial = x->PART;
-        aa.out = x->AO + static_cast<std::size_t>(t) * qd;
-        if (ctx > c.idx_topk) {
-          gpu::IndexerScores(x->Q8 + static_cast<std::size_t>(t) * c.idx_heads * c.idx_dim,
-                             x->WEFF + t * c.idx_heads, c.idx_heads, c.idx_dim, s.ic[slot], s.is[slot], ctx, x->SC,
-                             st);
-          gpu::TopK(x->SC, ctx, c.idx_topk, x->SEL, x->TKS, st);
-          aa.sel = x->SEL;
-          aa.count = c.idx_topk;
-        } else {
-          aa.sel = nullptr;
-          aa.count = ctx;
-        }
-        gpu::SparseAttention(aa, st);
-      }
+                        x->Q8, x->WEFF, x->Q16, st);
+      gpu::IdxArgs ia{};
+      ia.q8 = x->Q8;
+      ia.q16 = x->Q16;
+      ia.w_eff = x->WEFF;
+      ia.codes = s.ic[slot];
+      ia.scales = s.is[slot];
+      ia.T = T;
+      ia.pos0 = pos0;
+      ia.topk = c.idx_topk;
+      ia.hist = x->IHIST;
+      ia.prefix = x->IPREFIX;
+      ia.need = x->INEED;
+      ia.above = x->IABOVE;
+      ia.ties = x->ITIES;
+      ia.words = x->iwords;
+      ia.sel = x->ISEL;
+      gpu::IndexerTopK(ia, st);
+      gpu::AttnRowsArgs ar{};
+      ar.q = x->QKV;
+      ar.ldq = QKVW;
+      ar.H = c.n_heads;
+      ar.D = c.head_dim;
+      ar.T = T;
+      ar.pos0 = pos0;
+      ar.topk = c.idx_topk;
+      ar.kc = s.kc[slot];
+      ar.ks = s.ks[slot];
+      ar.vc = s.vc[slot];
+      ar.vs = s.vs[slot];
+      ar.sel = x->ISEL;
+      ar.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+      ar.partial = x->APART;
+      ar.out = x->AO;
+      ar.ldo = qd;
+      gpu::AttentionRows(ar, st);
       gemv(w.dsa.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
     }
     if (b.ffn == Ffn::kNone) {

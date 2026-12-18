@@ -512,6 +512,7 @@ struct Scratch {
   std::int32_t* ISEL;
   std::uint16_t* Q16;
   float* APART;
+  void* GPREP;  // GDP per-token prep records
   int capacity = 0;
 };
 
@@ -567,6 +568,7 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->ISEL = static_cast<std::int32_t*>(s->mem.Get(T * c.idx_topk * 4));
   s->Q16 = static_cast<std::uint16_t*>(s->mem.Get(T * c.idx_heads * c.idx_dim * 2));
   s->APART = f(T * c.n_heads * gpu::kMaxAttnChunks * (c.head_dim + 2));
+  s->GPREP = s->mem.Get(T * c.gdp_heads * gpu::kGdpPrepBytes);
   return s.get();
 }
 }  // namespace
@@ -754,6 +756,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, bool want_logi
       gpu::GdpArgs ga{x->Y,       x->DB,       w.gdp.db.n, w.gdp.nexpA, w.gdp.dtb,  s.ssm[slot],
                       x->O,       T,           c.gdp_heads, c.gdp_k,    c.gdp_v,    c.gdp_updates,
                       1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
+      ga.prep = x->GPREP;
       gpu::GdpRecurrence(ga, st);
       gpu::GdpGateNorm(x->O, x->P + C, P, T, c.gdp_heads, c.gdp_v, w.gdp.onorm, c.norm_eps, x->G, st);
       gemv(w.gdp.wo, x->G, c.gdp_heads * c.gdp_v, x->M, Dm, gpu::Epi::kBf16, false);

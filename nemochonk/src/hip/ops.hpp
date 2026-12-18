@@ -143,7 +143,9 @@ struct GdpArgs {
   bf16* out;           // [T][H*V]
   int T, H, K, V, U;
   float q_scale;
+  void* prep = nullptr;  // optional [T][H] kGdpPrepBytes scratch: enables the parallel prefill path
 };
+inline constexpr std::size_t kGdpPrepBytes = 1296;  // per token and head (K = 128, U = 3)
 void GdpRecurrence(const GdpArgs& a, hipStream_t stream);
 // out[t][h*V+i] = bf16(rmsnorm_h(o * silu(z)) * w)
 void GdpGateNorm(const bf16* o, const bf16* z, int ldz, int T, int H, int V, const float* w, float eps,

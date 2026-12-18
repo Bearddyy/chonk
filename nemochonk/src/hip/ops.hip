@@ -1308,6 +1308,126 @@ __global__ __launch_bounds__(256) void GdpRecurrenceKernel(GdpArgs a) {
   for (int i = 0; i < 32; ++i) st[i] = S[i];
 }
 
+// Prefill GDP in two steps. GdpPrepKernel (one block per token and head) computes what the recurrence needs per
+// token exactly as GdpRecurrenceKernel does: qn (f32, q_scale applied), kn (bf16) for the U updates, beta, decay.
+// GdpRowsKernel then runs the recurrence with one wave per 8 state rows (rows are independent), with the same
+// per-thread arithmetic order, so results are bit-identical to GdpRecurrenceKernel.
+struct GdpPrepRec {
+  float qn[128];
+  std::uint16_t kn[3][128];
+  float beta[3];
+  float decay;
+};
+static_assert(sizeof(GdpPrepRec) == kGdpPrepBytes, "GdpPrepRec size");
+
+__global__ __launch_bounds__(128) void GdpPrepKernel(GdpArgs a) {
+  constexpr int K = 128, U = 3;
+  __shared__ float red[4][U + 1];
+  const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, H = a.H;
+  const int C = H * K + H * U * K + H * U * a.V;
+  const bf16* y = a.y + static_cast<std::size_t>(t) * C;
+  GdpPrepRec* rec = reinterpret_cast<GdpPrepRec*>(a.prep) + static_cast<std::size_t>(t) * H + h;
+  float part[U + 1];
+  const float qv = Bf(y[h * K + tid]);
+  float kv[U];
+  part[0] = qv * qv;
+#pragma unroll
+  for (int j = 0; j < U; ++j) {
+    kv[j] = Bf(y[H * K + (h * U + j) * K + tid]);
+    part[j + 1] = kv[j] * kv[j];
+  }
+#pragma unroll
+  for (int j = 0; j <= U; ++j) part[j] = WaveSum(part[j]);
+  if ((tid & 31) == 0)
+#pragma unroll
+    for (int j = 0; j <= U; ++j) red[tid >> 5][j] = part[j];
+  __syncthreads();
+  float ss[U + 1];
+#pragma unroll
+  for (int j = 0; j <= U; ++j) ss[j] = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+  rec->qn[tid] = RoundBf(qv * rsqrtf(ss[0] + 1e-6f)) * a.q_scale;
+#pragma unroll
+  for (int j = 0; j < U; ++j) rec->kn[j][tid] = ToBf(RoundBf(kv[j] * rsqrtf(ss[j + 1] + 1e-6f)));
+  if (tid == 0) {
+    const bf16* db = a.db + static_cast<std::size_t>(t) * a.ldd;
+    const float x = Bf(db[h]) + a.dt_bias[h];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    rec->decay = expf(a.nexpA[h] * sp);
+#pragma unroll
+    for (int j = 0; j < U; ++j) rec->beta[j] = 1.0f / (1.0f + expf(-Bf(db[H + h * U + j])));
+  }
+}
+
+// One wave per (head, 8 rows). Lane owns row 8*blockIdx.y + lane/4, columns (lane%4)*32..+32.
+__global__ __launch_bounds__(32) void GdpRowsKernel(GdpArgs a) {
+  constexpr int K = 128, V = 64, U = 3;
+  __shared__ __attribute__((aligned(16))) GdpPrepRec buf[2];
+  const int h = blockIdx.x, lane = threadIdx.x, r = blockIdx.y * 8 + (lane >> 2), c0 = (lane & 3) * 32;
+  const int H = a.H;
+  const int C = H * K + H * U * K + H * U * V;
+  float* st = a.state + static_cast<std::size_t>(h) * V * K + r * K + c0;
+  float S[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) S[i] = st[i];
+  constexpr int kWords = sizeof(GdpPrepRec) / 16;  // 81 x 16 bytes
+  const U32x4* src = reinterpret_cast<const U32x4*>(reinterpret_cast<const GdpPrepRec*>(a.prep) + h);
+  const std::size_t tstride = static_cast<std::size_t>(H) * kWords;
+  U32x4 pre[3];
+  float vpre[U];
+  auto fetch = [&](int t) {
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      const int w = lane + i * 32;
+      if (w < kWords) pre[i] = src[static_cast<std::size_t>(t) * tstride + w];
+    }
+    const bf16* y = a.y + static_cast<std::size_t>(t) * C + H * K + H * U * K + (h * U) * V;
+#pragma unroll
+    for (int j = 0; j < U; ++j) vpre[j] = Bf(y[j * V + r]);
+  };
+  fetch(0);
+  for (int t = 0; t < a.T; ++t) {
+    U32x4* dst = reinterpret_cast<U32x4*>(&buf[t & 1]);
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      const int w = lane + i * 32;
+      if (w < kWords) dst[w] = pre[i];
+    }
+    float vv[U];
+#pragma unroll
+    for (int j = 0; j < U; ++j) vv[j] = vpre[j];
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    if (t + 1 < a.T) fetch(t + 1);
+    const GdpPrepRec& p = buf[t & 1];
+    const float decay = p.decay;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] *= decay;
+#pragma unroll
+    for (int j = 0; j < U; ++j) {
+      float kn[32];
+#pragma unroll
+      for (int i = 0; i < 32; ++i) kn[i] = Bf(p.kn[j][c0 + i]);
+      float q = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 32; ++i) q = fmaf(S[i], kn[i], q);
+      q += __shfl_xor(q, 1, 32);
+      q += __shfl_xor(q, 2, 32);
+      const float d = p.beta[j] * (vv[j] - q);
+#pragma unroll
+      for (int i = 0; i < 32; ++i) S[i] = fmaf(d, kn[i], S[i]);
+    }
+    float o = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) o = fmaf(S[i], p.qn[c0 + i], o);
+    o += __shfl_xor(o, 1, 32);
+    o += __shfl_xor(o, 2, 32);
+    if ((lane & 3) == 0) a.out[static_cast<std::size_t>(t) * H * V + h * V + r] = ToBf(o);
+  }
+#pragma unroll
+  for (int i = 0; i < 32; ++i) st[i] = S[i];
+}
+
 __global__ void GdpGateNormKernel(const bf16* o, const bf16* z, int ldz, int H, int V, const float* w, float eps,
                                   bf16* out) {
   __shared__ float scratch[32];
@@ -2261,6 +2381,16 @@ void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* con
 
 void GdpRecurrence(const GdpArgs& a, hipStream_t stream) {
   if (a.K != 128 || a.V != 64 || a.U != 3) throw std::invalid_argument("GdpRecurrence: unsupported shape");
+  static const int rows_from = [] {
+    const char* e = std::getenv("NEMOCHONK_GDP_ROWS_FROM");  // tokens from which the two-step path is used
+    return e ? std::atoi(e) : 16;
+  }();
+  if (a.prep && a.T >= rows_from) {
+    GdpPrepKernel<<<dim3(a.T, a.H), 128, 0, stream>>>(a);
+    GdpRowsKernel<<<dim3(a.H, a.V / 8), 32, 0, stream>>>(a);
+    LAUNCH_CHECK("GdpRecurrence");
+    return;
+  }
   GdpRecurrenceKernel<128, 64, 3><<<a.H, 256, 0, stream>>>(a);
   LAUNCH_CHECK("GdpRecurrence");
 }

@@ -516,3 +516,43 @@ Tokens are identical to plain greedy in all four runs.
   - Suspect: the component cache capturing its 7.7 GB snapshot (cache_captured_capacity_bytes) while decode runs. OPEN.
 - No decode regression from tiled experts or the tie list at 70K: verify+commit 38.2-38.5 ms per round in all variants.
 - List build with per-wave reservation: 2048x900K 330 -> 317 ms.
+
+### Crucible deep-dive (2026-12-18, v0.46.7 at ff99ea0; read only, nothing run from it)
+Their headline 89.6 tok/s C=1 / 2,627 tok/s 16K prefill uses a lossy trunk (Q4 GDP inputs, Q5 dense/shared/down,
+Q6 GDP out + DSA, Q6 head tail). Their own Q8_G64 build (v0.45.0) measured 34.4 AR / 50 MTP-3 tok/s and
+1,097 tok/s 16K prefill; their exact (MXFP8 + BF16 Huffman) mode 26 AR / 29-31 MTP-3. We are at 52-59 (MTP) and
+~1,440 at 16K, so their speed over ours is mostly the bit width. Lossless pieces worth taking:
+1. Prompt lookup copy drafts (their --lookup 7: copy/edit 102 -> 177 tok/s). DONE here (below), with gufo's own
+   PromptLookup (src/runtime/speculative/prompt_lookup.hpp, used by inkling2/loom).
+2. Exact LM-head screening (kernels/head_screen.h): a Q4 copy of the head plus per-row radius
+   ||W8 - Q4|| (+ rounding allowance); score all 262K rows in Q4, take exact Q8 scores of a few seeds (one per
+   1024-ID shard) as a lower bound on the max, rescore exactly every row whose upper bound
+   coarse + ||x||*radius reaches max - margin. Greedy: margin 0 (mean 31.8 survivors). Sampled with min_p:
+   margin T*ln(min_p) (mean 586). Not exact for plain temperature without min_p/top_k or with penalties/logprobs.
+   Our default sampling is T=1, min_p=0.005, so it applies to defaults. Saves ~0.4 GB of 0.86 GB head reads per
+   verify (~2 ms/round, ~5%). NEXT.
+3. Deeper MTP for greedy (their MTP-5 default at T=0, lead-based continuation). Our verify now allows 8 rows;
+   re-sweep drafts 3-5 with the confidence rule.
+4. Fused decode launches (664 -> 277), HIP-graph style. Their per-change gains ~+5-7%.
+5. Tree drafts (one sibling leaf); complex with GDP state, small gain for sampled.
+6. Lossless 2-bit UE8M0 expert scale packing: saves 1.9 GiB memory, ~0.8% bytes per token. Low priority.
+7. MALL prefetch on a second stream (their lab test 1.15-1.21x on small-kernel chains, none at >= 4 MiB);
+   non-temporal (slc/dlc) loads for streamed weights. Untested here.
+Not applicable: Huffman BF16 (lossless vs BF16, larger than our Q8), their prefill panels (BF16 WMMA on 4-6 bit).
+
+### Prompt lookup copy drafts (2026-12-18, commit 07c3926)
+- Runner: history of run tokens (Prefill assigns it from the prompt; a full cache hit restores it from a
+  PromptTokens prompt context; Advance / DecodeStep append). gufo PromptLookup: 12 matching tokens (greedy),
+  24 and prompt-only source (sampled), 5 to resume an accepted copy. Copies stop at control tokens.
+  Rows: 4, widening to 8 after a whole copy is kept; back-off 4..64 steps after a copy keeping < half.
+  Sampled: point-mass proposal, accept with p(d), else residual sample (exact in distribution).
+  NEMOCHONK_LOOKUP=0 disables. Engine::kMaxVerify 4 -> 8.
+- Exactness: probe --mtp 3/5/7 with NEMOCHONK_MTP_CONF=0 (T up to 8) tokens identical to plain greedy;
+  probe --lookup 7 identical (build/lookup_test.sh); server greedy reply identical (same sha) with lookup on/off.
+- Probe, copy prompt (build/copy_prompt.txt), 400 tokens: MTP 66.5 -> 109.8 tok/s (339/339 copied kept,
+  verify+commit 63.8 ms at T=8).
+- Server, ref/copy_chat.py (rename a class in a 4.3 KB header, reasoning low):
+  greedy 68.6 -> 106.4 tok/s (identical text); default sampled 61.4 -> 91.6-99.7 tok/s; T=0.7 98.1.
+  Sampled rewrite checked: identical to the expected rename.
+- Non-copy coding prompt (bench_depth, 2 runs x 2 interleaved): depth 0 52.3 -> 53.9, 16K 52.9 -> 54.5 tok/s.
+- api_test 5/5, cache_test 10/10, no WARN/ERROR.

@@ -57,6 +57,8 @@ class SessionHooks {
 // One sequence's recurrent and attention state.
 // Most extra draft-vocabulary ids a session tracks (see Session::draft_map).
 inline constexpr std::size_t kMaxDraftExtra = 65536;
+// Default threshold of Engine::DraftsToVerify (NEMOCHONK_MTP_CONF overrides).
+inline constexpr float kDefaultMtpConf = 0.45f;
 
 struct Session {
   int pos = 0;
@@ -115,8 +117,17 @@ class Engine {
   // Drafts n (1..kMaxVerify - 1) tokens to follow t0, the token at s.pos (not yet run), into drafts. With pick
   // empty, greedily on the device; else pick(logits of draft k: vocab floats on the host, k) chooses each.
   // Writes MTP rows s.pos .. s.pos + n - 1 (past the frontier); the session does not advance.
+  // probs (greedy only): the draft head's probability of each draft (softmax over the draft vocabulary).
   void Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
-             const std::function<std::int32_t(const float*, int)>& pick = {});
+             const std::function<std::int32_t(const float*, int)>& pick = {}, float* probs = nullptr);
+  // How many of n drafts to verify: the longest prefix whose cumulative draft probability is >= threshold
+  // (each verified row costs about a quarter of a token; rows unlikely to be accepted are not worth it).
+  static int DraftsToVerify(const float* probs, int n, float threshold) {
+    float c = 1.0f;
+    int m = 0;
+    while (m < n && (c *= probs[m]) >= threshold) ++m;
+    return m;
+  }
   // Runs tokens (1..kMaxVerify) at s.pos and writes the logits of every row ([T][vocab], host). The session stays
   // incoherent until Commit keeps the first `accepted` (1..T) of them; nothing else may run in between.
   void Verify(Session& s, std::span<const std::int32_t> tokens, float* logits);

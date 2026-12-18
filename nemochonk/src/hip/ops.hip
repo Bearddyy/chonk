@@ -2292,7 +2292,7 @@ __global__ void ScatterKernel(const float* src, int n, const std::int32_t* map, 
 }
 
 __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std::int32_t* idx,
-                                                     const std::int32_t* map) {
+                                                     const std::int32_t* map, float* prob) {
   __shared__ float bv[32];
   __shared__ int bi[32];
   float v = -FLT_MAX;
@@ -2311,6 +2311,22 @@ __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std:
     for (int w = 1; w < 32; ++w)
       if (bv[w] > v || (bv[w] == v && bi[w] < id)) v = bv[w], id = bi[w];
     *idx = map ? map[id] : id;
+    bv[0] = v;
+  }
+  if (!prob) return;
+  __syncthreads();
+  const float m = bv[0];
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf(x[i] - m);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor(sum, o, 32);
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) bv[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float t = 0.0f;
+    for (int w = 0; w < 32; ++w) t += bv[w];
+    *prob = 1.0f / t;
   }
 }
 
@@ -2609,8 +2625,9 @@ void SparseAttention(const AttnArgs& a, hipStream_t stream) {
   LAUNCH_CHECK("SparseAttention");
 }
 
-void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, const std::int32_t* map) {
-  ArgmaxKernel<<<1, 1024, 0, stream>>>(logits, n, idx, map);
+void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, const std::int32_t* map,
+            float* prob) {
+  ArgmaxKernel<<<1, 1024, 0, stream>>>(logits, n, idx, map, prob);
   LAUNCH_CHECK("Argmax");
 }
 

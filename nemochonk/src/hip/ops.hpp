@@ -246,7 +246,9 @@ void AttentionRows(const AttnRowsArgs& a, hipStream_t stream);
 
 // argmax of f32 logits [n] -> idx (int32, device).
 // *idx = index of the largest logit (lowest index on ties), or map[index] when map is given.
-void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, const std::int32_t* map = nullptr);
+// prob: softmax probability of the largest logit.
+void Argmax(const float* logits, int n, std::int32_t* idx, hipStream_t stream, const std::int32_t* map = nullptr,
+            float* prob = nullptr);
 // dst[0..vocab) = -inf except dst[map[i]] = src[i] for i < n.
 void ExpandLogits(const float* src, int n, const std::int32_t* map, float* dst, int vocab, hipStream_t stream);
 

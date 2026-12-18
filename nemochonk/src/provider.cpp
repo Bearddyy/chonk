@@ -25,6 +25,6 @@ void nemochonk_provider_register(gufo::ext::Registry& registry) {
       .bench_driver = nullptr,
       .prompt_driver = nullptr,
       .chat_driver = nullptr,
-      .speculative_defaults = {{.backend = "mtp", .max_draft_tokens = 3, .min_draft_tokens = 1}},
+      .speculative_defaults = {{.backend = "mtp", .max_draft_tokens = 2, .min_draft_tokens = 1}},
   });
 }

@@ -300,23 +300,31 @@ class Runner final : public ext::HipTextModelRunner {
     std::array<std::int32_t, Engine::kMaxVerify> cand{};
     cand[0] = static_cast<std::int32_t>(t0);
     std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
+    std::array<float, Engine::kMaxVerify> probs{};
     if (greedy) {
-      engine_->Draft(ss, cand[0], n, cand.data() + 1);
+      engine_->Draft(ss, cand[0], n, cand.data() + 1, {}, probs.data());
     } else {
       auto ds = work.WithoutConstraint();
       engine_->Draft(ss, cand[0], n, cand.data() + 1, [&](const float* l, int k) {
         q[k] = ds.Distribution(std::span<const float>(l, vocab));
         const auto d = q[k].Sample(ds.mutable_rng_state());
+        probs[k] = static_cast<float>(q[k].probability(d));
         ds.Accept(d);
         return static_cast<std::int32_t>(d);
       });
     }
-    const int T = n + 1;
+    // Verify only the drafts likely enough to be accepted (each verified row costs ~5 ms).
+    static const float conf = [] {
+      const char* v = std::getenv("NEMOCHONK_MTP_CONF");
+      return v ? std::strtof(v, nullptr) : kDefaultMtpConf;
+    }();
+    const int m = Engine::DraftsToVerify(probs.data(), n, conf);
+    const int T = m + 1;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
     engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data());
     constexpr float kMasked = -std::numeric_limits<float>::infinity();
     int accepted = 0;
-    for (int k = 0; k < n; ++k) {
+    for (int k = 0; k < m; ++k) {
       float* row = s.verify_logits.data() + k * vocab;
       row[kEndCall] = row[kNextCall] = kMasked;  // not in a call (a call opening ends the step)
       const std::span<const float> vr(row, vocab);
@@ -360,7 +368,7 @@ class Runner final : public ext::HipTextModelRunner {
     s.logits_ready = true;
     sampler.CopyDrawStateFrom(work);
     step.draft_rounds = 1;
-    step.draft_tokens = static_cast<std::size_t>(n);
+    step.draft_tokens = static_cast<std::size_t>(m);
     step.draft_accepted_tokens = static_cast<std::size_t>(accepted);
     return step;
   }
@@ -429,7 +437,8 @@ std::shared_ptr<gufo::ext::TextModelRunner> CreateRunner(const gufo::ext::TextRu
     return nullptr;
   };
   // MTP (the checkpoint's own head) drafts by default; --speculative off or NEMOCHONK_MTP=0 turns it off.
-  int drafts = Engine::kMaxVerify - 1;
+  // Two drafts: fastest at long context (70K: 53.3 tok/s vs 51.3 with three; short prompts 59.0 vs 60.8).
+  int drafts = 2;
   switch (options.speculative.backend) {
     case gufo::ext::TextSpeculativeBackend::kDisabled:
       if (options.speculative.off) drafts = 0;

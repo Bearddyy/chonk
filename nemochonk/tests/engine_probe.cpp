@@ -152,16 +152,22 @@ int main(int argc, char** argv) {
       std::int32_t d[Engine::kMaxVerify];
       std::int32_t cand[Engine::kMaxVerify] = {t0};
       const auto a0 = std::chrono::steady_clock::now();
-      e.Draft(*s, t0, n, d);
+      float pr[Engine::kMaxVerify];
+      e.Draft(*s, t0, n, d, {}, pr);
       const auto a1 = std::chrono::steady_clock::now();
-      for (int k = 0; k < n; ++k) cand[k + 1] = d[k];
+      static const float conf = [] {
+        const char* v = std::getenv("NEMOCHONK_MTP_CONF");
+        return v ? std::strtof(v, nullptr) : nemochonk::kDefaultMtpConf;
+      }();
+      const int m = Engine::DraftsToVerify(pr, n, conf);
+      for (int k = 0; k < m; ++k) cand[k + 1] = d[k];
       vl.resize(static_cast<std::size_t>(Engine::kMaxVerify) * e.Cfg().vocab);
-      e.Verify(*s, std::span<const std::int32_t>(cand, n + 1), vl.data());
+      e.Verify(*s, std::span<const std::int32_t>(cand, m + 1), vl.data());
       t_draft += std::chrono::duration<double>(a1 - a0).count();
       t_verify += std::chrono::duration<double>(std::chrono::steady_clock::now() - a1).count();
       int acc = 0;
       bool eos = false;
-      for (int k = 0; k < n; ++k) {
+      for (int k = 0; k < m; ++k) {
         const float* row = vl.data() + static_cast<std::size_t>(k) * e.Cfg().vocab;
         const auto target = static_cast<std::int32_t>(std::max_element(row, row + e.Cfg().vocab) - row);
         if (target != d[k]) break;
@@ -176,7 +182,7 @@ int main(int argc, char** argv) {
       logits.assign(vl.begin() + static_cast<std::ptrdiff_t>(acc) * e.Cfg().vocab,
                     vl.begin() + static_cast<std::ptrdiff_t>(acc + 1) * e.Cfg().vocab);
       ++rounds;
-      drafted += n;
+      drafted += m;
       accepted_total += acc;
       if (eos) break;
     }

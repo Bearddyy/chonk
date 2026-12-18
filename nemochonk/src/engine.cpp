@@ -657,6 +657,7 @@ struct Scratch {
   // (draft) row, draft tokens; verify history of GDP state and conv inputs per GDP slot.
   bf16 *CAT = nullptr, *MS = nullptr, *HP = nullptr, *HM = nullptr;
   std::int32_t* TOKM = nullptr;
+  float* PROBM = nullptr;  // draft probabilities [kMaxVerify]
   float* GHIST = nullptr;
   bf16* CHIST = nullptr;
   int capacity = 0;
@@ -718,6 +719,7 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->ISCORES = f(static_cast<std::size_t>(gpu::kIdxStoredRows) * capacity);
   s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(D);
   s->TOKM = static_cast<std::int32_t*>(s->mem.Get(64));
+  s->PROBM = static_cast<float*>(s->mem.Get(64));
   const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
   s->GHIST = f(static_cast<std::size_t>(c.n_gdp) * (Engine::kMaxVerify - 1) * hvk);
   s->CHIST = b(static_cast<std::size_t>(c.n_gdp) * (3 + Engine::kMaxVerify) * C);
@@ -772,7 +774,7 @@ void Engine::MtpFrontierHidden(Session& s) {
 }
 
 void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
-                   const std::function<std::int32_t(const float*, int)>& pick) {
+                   const std::function<std::int32_t(const float*, int)>& pick, float* probs) {
   if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
   if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
   if (n < 1 || n >= kMaxVerify || s.pos + n > s.capacity) throw std::invalid_argument("nemochonk: draft count");
@@ -800,12 +802,13 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
       if (d < 0 || d >= c.vocab) throw std::invalid_argument("nemochonk: draft token out of range");
       Check(hipMemcpyAsync(x->TOKM + k + 1, &d, 4, hipMemcpyHostToDevice, st), "draft");
     } else if (t.head_n) {
-      gpu::Argmax(x->LOGITS + c.vocab, dn, x->TOKM + k + 1, st, s.draft_map);
+      gpu::Argmax(x->LOGITS + c.vocab, dn, x->TOKM + k + 1, st, s.draft_map, x->PROBM + k);
     } else {
-      gpu::Argmax(x->LOGITS, c.vocab, x->TOKM + k + 1, st);
+      gpu::Argmax(x->LOGITS, c.vocab, x->TOKM + k + 1, st, nullptr, x->PROBM + k);
     }
   }
   Check(hipMemcpyAsync(drafts, x->TOKM + 1, 4 * n, hipMemcpyDeviceToHost, st), "draft");
+  if (probs && !pick) Check(hipMemcpyAsync(probs, x->PROBM, 4 * n, hipMemcpyDeviceToHost, st), "draft");
   Check(hipStreamSynchronize(st), "draft");
 }
 

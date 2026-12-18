@@ -221,6 +221,9 @@ struct IdxArgs {
   // and the radix passes read them instead of recomputing them from the keys.
   float* stored = nullptr;
   std::size_t stored_ld = 0;
+  // > 0: stored holds this many rows; any T runs in blocks of stored_rows rows on the stored-score path (scores
+  // computed once instead of once per radix pass; same selections).
+  int stored_rows = 0;
 };
 inline constexpr int kIdxStoredRows = 64;
 void IndexerTopK(const IdxArgs& a, hipStream_t stream);

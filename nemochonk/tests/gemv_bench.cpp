@@ -153,6 +153,38 @@ int main(int argc, char** argv) {
     std::int32_t* sel;
     Check(hipMalloc(&sel, static_cast<std::size_t>(T) * topk * 4), "m");
     gpu::IdxArgs ia{dq, dq16, dw, dc, dks, T, pos0, topk, hist, pre, need, ab, ti, words, sel};
+    if (const char* rows = std::getenv("IDX_CMP_ROWS")) {
+      // Blocked stored-score path vs the five recomputing passes: exact selections and time.
+      gpu::IdxArgs sb = ia;
+      sb.stored_rows = std::atoi(rows);
+      Check(hipMalloc(&sb.stored, static_cast<std::size_t>(sb.stored_rows) * (pos0 + T) * 4), "m");
+      sb.stored_ld = static_cast<std::size_t>(pos0 + T);
+      std::int32_t* sel2;
+      Check(hipMalloc(&sel2, static_cast<std::size_t>(T) * topk * 4), "m");
+      sb.sel = sel2;
+      auto timed = [&](const gpu::IdxArgs& x) {
+        gpu::IndexerTopK(x, st);
+        hipEvent_t a0, a1;
+        Check(hipEventCreate(&a0), "e");
+        Check(hipEventCreate(&a1), "e");
+        Check(hipEventRecord(a0, st), "e");
+        for (int it = 0; it < 3; ++it) gpu::IndexerTopK(x, st);
+        Check(hipEventRecord(a1, st), "e");
+        Check(hipEventSynchronize(a1), "e");
+        float m = 0;
+        Check(hipEventElapsedTime(&m, a0, a1), "e");
+        return m / 3;
+      };
+      const float t5 = timed(ia), tb = timed(sb), t5b = timed(ia), tbb = timed(sb);
+      std::vector<std::int32_t> s1(static_cast<std::size_t>(T) * topk), s2(s1.size());
+      Check(hipMemcpy(s1.data(), sel, s1.size() * 4, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(s2.data(), sel2, s2.size() * 4, hipMemcpyDeviceToHost), "copy");
+      long diff = 0;
+      for (std::size_t i = 0; i < s1.size(); ++i) diff += s1[i] != s2[i];
+      std::printf("T=%d pos0=%d: five passes %.1f ms, stored blocks of %d rows %.1f ms; selections differing: %ld of "
+                  "%zu\n", T, pos0, std::min(t5, t5b), sb.stored_rows, std::min(tb, tbb), diff, s1.size());
+      return 0;
+    }
     if (std::getenv("IDX_STORED")) {  // stored-score path
       Check(hipMalloc(&ia.stored, static_cast<std::size_t>(T) * (pos0 + T) * 4), "m");
       ia.stored_ld = static_cast<std::size_t>(pos0 + T);

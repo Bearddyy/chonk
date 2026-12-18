@@ -2571,19 +2571,44 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
     const char* e = std::getenv("NEMOCHONK_IDX_STORED");  // max rows for the stored-score path (0: never)
     return e ? std::atoi(e) : kIdxStoredRows;
   }();
+  const auto stored_pass = [&](const IdxArgs& b) {
+    const dim3 g((b.pos0 + b.T + kIdxKeys - 1) / kIdxKeys, (b.T + kIdxTok - 1) / kIdxTok);
+    const int sb = (b.T + 7) / 8;
+    IdxPassKernel<IdxMode::kScores><<<g, 128, 0, stream>>>(b);
+    const dim3 sg((b.pos0 + b.T + kIdxScoreChunk - 1) / kIdxScoreChunk, b.T);
+    IdxScorePassKernel<0><<<sg, 256, 0, stream>>>(b);
+    IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 0);
+    IdxScorePassKernel<1><<<sg, 256, 0, stream>>>(b);
+    IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 1);
+    IdxScorePassKernel<2><<<sg, 256, 0, stream>>>(b);
+    IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 2);
+    IdxScorePassKernel<3><<<sg, 256, 0, stream>>>(b);
+    IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 3);
+    IdxScorePassKernel<4><<<sg, 256, 0, stream>>>(b);
+    IdxCompactKernel<<<b.T, 256, 0, stream>>>(b);
+  };
   if (a.stored && a.T <= std::min(stored_max, kIdxStoredRows)) {
-    IdxPassKernel<IdxMode::kScores><<<grid, 128, 0, stream>>>(a);
-    const dim3 sg((a.pos0 + a.T + kIdxScoreChunk - 1) / kIdxScoreChunk, a.T);
-    IdxScorePassKernel<0><<<sg, 256, 0, stream>>>(a);
-    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 0);
-    IdxScorePassKernel<1><<<sg, 256, 0, stream>>>(a);
-    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 1);
-    IdxScorePassKernel<2><<<sg, 256, 0, stream>>>(a);
-    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 2);
-    IdxScorePassKernel<3><<<sg, 256, 0, stream>>>(a);
-    IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 3);
-    IdxScorePassKernel<4><<<sg, 256, 0, stream>>>(a);
-    IdxCompactKernel<<<a.T, 256, 0, stream>>>(a);
+    stored_pass(a);
+    LAUNCH_CHECK("IndexerTopK");
+    return;
+  }
+  if (a.stored && a.stored_rows > 0 && stored_max != 0) {
+    // Blocks of stored_rows rows: row t of block b0 is row b0 + t of the call (its own causal limit pos0 + b0 + t).
+    for (int b0 = 0; b0 < a.T; b0 += a.stored_rows) {
+      IdxArgs b = a;
+      b.T = std::min(a.stored_rows, a.T - b0);
+      b.pos0 = a.pos0 + b0;
+      if (b.q8) b.q8 += static_cast<std::size_t>(b0) * 512;
+      b.q16 += static_cast<std::size_t>(b0) * 512;
+      b.w_eff += static_cast<std::size_t>(b0) * 4;
+      b.hist += static_cast<std::size_t>(b0) * 256;
+      b.prefix += b0;
+      b.need += b0;
+      b.above += static_cast<std::size_t>(b0) * a.words;
+      b.ties += static_cast<std::size_t>(b0) * a.words;
+      b.sel += static_cast<std::size_t>(b0) * a.topk;
+      stored_pass(b);
+    }
     LAUNCH_CHECK("IndexerTopK");
     return;
   }

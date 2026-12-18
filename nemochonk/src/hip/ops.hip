@@ -1971,10 +1971,9 @@ __global__ __launch_bounds__(256) void IdxScorePassKernel(IdxArgs a) {
 // to it are appended to the row's list and counted in the digit-1 histogram. Block = (1024 keys, row).
 __global__ __launch_bounds__(256) void IdxListBuildKernel(IdxArgs a) {
   __shared__ std::uint32_t hist[256];
-  __shared__ std::uint32_t wcount[8], base;
   const int t = blockIdx.y, n0 = blockIdx.x * kIdxScoreChunk, ctx = a.pos0 + t + 1;
   if (ctx <= a.topk || n0 >= ctx) return;
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
   const float* sc = a.stored + static_cast<std::size_t>(t) * a.stored_ld;
   std::uint32_t* list = a.list + static_cast<std::size_t>(t) * a.stored_ld;
   const std::uint32_t pre = a.prefix[t];
@@ -1983,31 +1982,24 @@ __global__ __launch_bounds__(256) void IdxListBuildKernel(IdxArgs a) {
   const int n1 = min(n0 + kIdxScoreChunk, ctx);
   for (int c0 = n0; c0 < n1; c0 += 256) {
     const int n = c0 + threadIdx.x;
-    std::uint32_t key = 0;
     bool tie = false;
     if (n < n1) {
-      key = OrderKey(sc[n]);
+      const std::uint32_t key = OrderKey(sc[n]);
       const std::uint32_t top = key >> 24;
       if (top > pre) atomicOr(a.above + static_cast<std::size_t>(t) * a.words + (n >> 5), 1u << (n & 31));
       tie = top == pre;
       if (tie) atomicAdd(&hist[(key >> 16) & 0xFFu], 1u);
     }
+    // Per-wave reservation in the row's list (no block barrier).
     const std::uint32_t m = static_cast<std::uint32_t>(__ballot(tie));
-    if (lane == 0) wcount[wave] = __popc(m);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      std::uint32_t total = 0;
-      for (int w = 0; w < 8; ++w) {
-        const std::uint32_t c = wcount[w];
-        wcount[w] = total;
-        total += c;
-      }
-      base = total ? atomicAdd(a.list_count + t, total) : 0u;
+    if (m) {
+      std::uint32_t base = 0;
+      if (lane == 0) base = atomicAdd(a.list_count + t, static_cast<std::uint32_t>(__popc(m)));
+      base = __shfl(base, 0, 32);
+      if (tie) list[base + __popc(m & ((1u << lane) - 1u))] = static_cast<std::uint32_t>(n);
     }
-    __syncthreads();
-    if (tie) list[base + wcount[wave] + __popc(m & ((1u << lane) - 1u))] = static_cast<std::uint32_t>(n);
-    __syncthreads();
   }
+  __syncthreads();
   const std::uint32_t v = hist[threadIdx.x];
   if (v) atomicAdd(a.hist + static_cast<std::size_t>(t) * 256 + threadIdx.x, v);
 }

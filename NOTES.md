@@ -345,7 +345,7 @@ amd_iommu=off (user declined; not needed to fit).
    need position-independent kernels (pos from device memory) or per-step graph update.
 3. MTP loop: adaptive draft count from running acceptance; skip host round trip Draft->Verify when greedy
    (tokens device to device); multi-block argmax (136 us); one batched commit-copy kernel (64 memcpys now);
-   vocab-pruned draft head (crucible drafts on the first 16,384 ids); tree/multi-candidate drafts.
+   tree/multi-candidate drafts. (Vocab-pruned draft head: DONE 7ea9c00, see below.)
 4. GEMV efficiency: head GEMV 218 GB/s, qkvz pair ~213 GB/s, vs ~245 GB/s cold DRAM roof (crucible measures
    MALL 719 GB/s): ~10% possible.
 5. Fusions: ActQuant into producers, GdpGateNorm into wo GEMV, router into gate GEMV epilogue.
@@ -383,3 +383,29 @@ Reverted. The patch is kept at build/idx_cand_path.patch (gitignored).
 - End to end, grouped verify+commit was 47.6 ms vs 43.0 ms per round.
 - Also tried: decoding each weight group once for all T tokens (RawDecode + Dot32). It was slower: 44.6 vs 43.0 ms per round.
 - Both reverted; the patch is at build/expert_group.patch.
+
+### Draft head over a subset vocabulary (2026-12-18, commit 7ea9c00)
+- Drafts score 32768 ids plus the session's context ids.
+  - The 32768 are ranked by frequency over the gufo tree: `tools/draft_vocab.py` writes `nemochonk/src/draft_vocab.inc`.
+  - Context ids are any id the session has run that isn't in the static set, up to 65536. Their rows are gathered from a full MXFP4 head copy (GemvArgs::row_ids).
+- Verify still scores the full vocabulary, so output is unchanged. `NEMOCHONK_DRAFT_VOCAB=full` restores the full draft head.
+- Static-subset coverage on held-out text: first-32K ids cover 85%; frequency-ranked 32K covers 99.6% of code and 97.8% of notes and model output.
+- Without the context ids, 70K acceptance fell from 48.1% to 42.3%. With them it is unchanged.
+
+| prompt | draft head | draft ms per round | acceptance | decode |
+|---|---|---|---|---|
+| short | full | 8.5 | 61.1% | 52.7 tok/s |
+| short | subset | 3.6 | 61.1% | 57.8 tok/s |
+| 70K | full | 9.2 | 48.1% | 42.7 tok/s |
+| 70K | subset | 4.2 | 48.1% | 46.7 tok/s |
+
+Tokens are identical to plain greedy in all four runs.
+- Server: api_test 5/5, cache_test 10/10; sampled prompts coherent at 43-54 tok/s overall.
+- Draft count at 70K (subset head):
+  - 1 draft: 49.1 tok/s
+  - 2 drafts: 51.7 tok/s
+  - 3 drafts: 46.6 tok/s
+  - Each extra verified row costs ~5 ms (verify+commit 35.5 / 40.6 / 45.9 ms for T = 2 / 3 / 4).
+  - Next: draft 3, then verify only the prefix whose cumulative draft probability is >= NEMOCHONK_MTP_CONF.
+- Thermal: the GPU reached 82 C / 118 W during back-to-back runs. A/B runs now interleave the variants and call
+  build/cool.sh (wait until < 60 C, max 120 s) before each timed run.

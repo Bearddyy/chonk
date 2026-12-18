@@ -39,8 +39,8 @@ sampling::TextSamplingDefaults SamplingDefaults() {
 constexpr TokenId kEndCall = 999;   // <SPECIAL_999>
 constexpr TokenId kNextCall = 998;  // <SPECIAL_998>
 
-// Without an explicit context, sessions hold 256K tokens (about 1.4 GB of DSA rows each); the model allows 1M.
-constexpr std::uint32_t kDefaultContext = 262144;
+// Without an explicit context, sessions hold 512K tokens (about 2.8 GB of DSA rows each); the model allows 1M.
+constexpr std::uint32_t kDefaultContext = 524288;
 
 class State final : public ext::TextRunnerState {
  public:

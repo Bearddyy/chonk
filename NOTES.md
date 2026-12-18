@@ -504,3 +504,15 @@ Tokens are identical to plain greedy in all four runs.
 | ActQuant | 3.5% (could fuse into the GEMM A-load) |
 
   - Bigger passes help little: NEMOCHONK_PASS=16384 gives +3%.
+
+### Depth results after the prefill work (2026-12-18)
+- Server, 549K needle (548,947 tokens), passed:
+  - Prefill 604 -> 868 tok/s (15.2 -> 10.5 min).
+  - Decode 44.3 -> 38.3 tok/s, with the same draft stats (28/39 accepted, 27 rounds), so ~7 ms more per round.
+- Probe, 524K C++ prompt (build/code520k.txt = code250k twice):
+  - Prefill 922 tok/s.
+  - Decode 53.7 tok/s (91% acceptance, flattering: the second half repeats the first). Verify+commit is 44.1 ms per round vs 38.5 at 70K; the +5.6 ms is the indexer at depth, as expected.
+  - So the server's slower decode at 549K is server-side, ~5 ms per round, not the engine.
+  - Suspect: the component cache capturing its 7.7 GB snapshot (cache_captured_capacity_bytes) while decode runs. OPEN.
+- No decode regression from tiled experts or the tie list at 70K: verify+commit 38.2-38.5 ms per round in all variants.
+- List build with per-wave reservation: 2048x900K 330 -> 317 ms.

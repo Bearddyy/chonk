@@ -202,6 +202,21 @@ Stop points that need the user's OK: after stage 0 and after stage 2.
 | 69,371 | 0.5 | 1/1 | 125 (557 s) | 15.8 |
 Long-context prefill and decode both pay for the per-query indexer scan over all keys (8 layers x ctx x 128 B).
 
+## Quality: Q8_0 vs BF16 GDP/head (2026-12-18)
+Teacher-forced logits on the decode path (`nemochonk_probe --text-file build/quality.txt --teacher F`; corpus =
+3 KB of the reference README + 2.5 KB of ref/nemochonk_ref.py, 1579 tokens), CPU reference logits for the first
+400 (`nemochonk_ref.py --tokens-file --max-tokens 400 --save-logits`, 82 s), `ref/kl_compare.py P Q`:
+| P vs Q (positions) | KL mean | KL p99 | top-1 agree |
+|---|---|---|---|
+| CPU ref vs GPU BF16 (400) | 0.0058 | 0.081 | 98.0% |
+| CPU ref vs GPU Q8_0 (400) | 0.0052 | 0.057 | 98.0% |
+| CPU ref vs GPU Q8_0 GDP + BF16 head (400) | 0.0053 | 0.056 | 97.75% |
+| GPU BF16 vs GPU Q8_0 (400) | 0.0046 | 0.051 | 98.0% |
+| GPU BF16 vs GPU Q8_0 (1579) | 0.0070 | 0.065 | 96.8% |
+Q8_0 is as close to the reference as our BF16 path; the floor comes from MXFP8 activation rounding amplifying any
+difference. **Decision: Q8_0 GDP + head stays the default** (the brief's "other large matrices 8-bit"; decode
+23.4 vs 18.9 tok/s). BF16 stays available (`NEMOCHONK_BF16=1`, probe --gdp-bf16 --head-bf16) for reference checks.
+
 ## Next step
 1. Per-kernel checks of DSA (indexer, top-k, attention) and GDP on identical inputs (isolate kernel error from
    amplification); quality metric (KL over positions) for Q8_0 vs BF16 GDP/head.

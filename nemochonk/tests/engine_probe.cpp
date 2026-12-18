@@ -7,11 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "engine.hpp"
+#include "tekken.hpp"
 
 using namespace nemochonk;
 
@@ -20,7 +22,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: %s model_dir --tokens ids [--gen N] [--dump DIR]\n", argv[0]);
     return 2;
   }
-  std::string dir = argv[1], dump_dir, logits_file;
+  std::string dir = argv[1], dump_dir, logits_file, teacher_file;
   std::vector<std::int32_t> tokens;
   int gen = 0, ctx = 8192;
   std::size_t prefill_chunk = 8;
@@ -36,6 +38,26 @@ int main(int argc, char** argv) {
       std::ifstream f(next());
       std::string t;
       while (std::getline(f, t, ',')) tokens.push_back(std::stoi(t));
+    } else if (a == "--text-file") {
+      // BOS + the file's text as plain tekken tokens.
+      std::ifstream f(next());
+      const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      std::string err;
+      auto tok = nemochonk::Tekken::Load(dir + "/tekken.json", &err);
+      if (!tok) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+      }
+      tokens = {1};
+      for (const auto id : tok->Encode(text)) tokens.push_back(static_cast<std::int32_t>(id));
+    } else if (a == "--save-tokens") {
+      std::ofstream f(next());
+      for (std::size_t j = 0; j < tokens.size(); ++j) f << (j ? "," : "") << tokens[j];
+    } else if (a == "--max-tokens") {
+      const auto n = static_cast<std::size_t>(std::stoul(next()));
+      if (tokens.size() > n) tokens.resize(n);
+    } else if (a == "--teacher") {
+      teacher_file = next();
     } else if (a == "--prefill-chunk") {
       prefill_chunk = static_cast<std::size_t>(std::stoul(next()));
     } else if (a == "--gen") {
@@ -58,6 +80,21 @@ int main(int argc, char** argv) {
   try {
     Engine e(dir, opt);
     auto s = e.NewSession(ctx);
+    if (!teacher_file.empty()) {
+      // Teacher forcing on the decode path: the f16 logits after every token, [tokens][vocab].
+      std::ofstream f(teacher_file, std::ios::binary);
+      std::vector<float> lg;
+      std::vector<_Float16> h(e.Cfg().vocab);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (const auto t : tokens) {
+        e.Forward(*s, std::vector<std::int32_t>{t}, &lg);
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] = static_cast<_Float16>(lg[i]);
+        f.write(reinterpret_cast<const char*>(h.data()), h.size() * 2);
+      }
+      const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::fprintf(stderr, "teacher %zu tokens: %.1f s (%.2f tok/s)\n", tokens.size(), dt, tokens.size() / dt);
+      return 0;
+    }
     int pos = 0;
     auto dumper = [&](const BlockDump& d) {
       if (dump_dir.empty()) return;

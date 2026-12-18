@@ -471,6 +471,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True)
     ap.add_argument("--tokens")
+    ap.add_argument("--tokens-file", help="comma-separated ids")
+    ap.add_argument("--max-tokens", type=int, default=0, help="truncate the prompt")
+    ap.add_argument("--save-logits", help="write every prompt position's logits as f16 [T][vocab]")
     ap.add_argument("--chat")
     ap.add_argument("--chat-file")
     ap.add_argument("--effort", default="high")
@@ -485,7 +488,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     if args.chat_file:
         args.chat = open(args.chat_file).read()
-    if args.tokens:
+    if args.tokens_file:
+        tokens = [int(t) for t in open(args.tokens_file).read().replace("\n", "").split(",") if t.strip()]
+    elif args.tokens:
         tokens = [int(x) for x in args.tokens.split(",")]
     else:
         from mistral_common.protocol.instruct.request import ChatCompletionRequest
@@ -494,11 +499,15 @@ def main():
         req = ChatCompletionRequest.from_openai(messages=[{"role": "user", "content": args.chat}],
                                                 reasoning_effort=args.effort)
         tokens = tok.encode_chat_completion(req).tokens
+    if args.max_tokens:
+        tokens = tokens[:args.max_tokens]
     model = Model(args.weights, args.mode)
     st = State()
     t0 = time.time()
     logits = model.forward(tokens, st, args.out if args.dump else None, verbose=True)
     print(f"prefill {len(tokens)} tokens: {time.time() - t0:.1f}s", file=sys.stderr)
+    if args.save_logits:
+        logits.to(torch.float16).numpy().tofile(args.save_logits)
     top = torch.topk(logits, 20, dim=-1)
     result = {"mode": args.mode, "prompt": tokens, "prompt_top_ids": top.indices, "prompt_top_vals": top.values,
               "last_logits": logits[-1].clone(), "last_hidden": model.last_hidden[-1].clone(), "gen": [],

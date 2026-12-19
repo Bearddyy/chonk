@@ -929,3 +929,6 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - MapEffort now: none/minimal/low/medium -> low, high -> high, xhigh/max -> max. Covers every llama-swap client.
 - build/effort_check.py (greedy, linked-list prompt): none/medium/low identical (378 tokens), high 401 tokens,
   different text; api_test 5/5. Pinned to dist/gufo.
+- pi calculator at the new default (low, 2b74b9c): 94.8 s, 6 turns (bash 2, write 2, rewind 1), 4727 out
+  (2162 reasoning), 51.7 tok/s, max ctx 6.9K, 21/21, 0 tool errors; 212-line calc.py + 37-line test file. Banner
+  is a garbled word ("decle"). vs high (run 2): 188.7 s, 9249 out. vs Qwen Flash Next: 624.2 s.

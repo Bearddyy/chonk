@@ -771,3 +771,23 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   prefill, minus the 2.1% GPU slowdown, minus ~0.5 ms dispatch per call and HIP<->XRT sync: net ~0-3%. A tuned
   kernel at 15-25 TOPS could make it ~5-8%, but needs per-group scales in the NPU kernel, XRT inside gufo and the
   memlock workaround. Not worth it for this model; no decode gain at all.
+
+## Batched drafts and one attention launch per batch (2026-12-19)
+- Engine::DraftBatch (greedy): each draft step is one MTP pass over the seats still drafting (rows sorted by
+  draft count, so they are a prefix); full MtpPass takes several one-row groups (head logits per row at
+  LOGITS + r * (head_n + kMaxDraftExtra), extras and Argmax per session). Runner: Begin(defer) stops before a
+  greedy draft, DecodeBatch drafts all such requests together (Draft for one), then Plan; sampled drafts stay
+  per request. Scratch: HM is kMaxBatchRows rows, TOKB/PROBB [kMaxVerify][16].
+- AttentionRows groups: one launch over every session's rows (per-group caches/positions in the kernel args,
+  top-k selections at each group's row offset in ISEL). A 1-row call was ~140 us at ~1.6K context (16 blocks:
+  latency-bound), once per seat per DSA layer and per draft step.
+- Checks: probe --batch-texts x8 identical to serial (8/8), BATCH_DRAFT_CHECK: 0 of 1244 batched drafts differ
+  from Draft (tokens and probabilities); single-session regress1 identical to probe_old, 68.5 tok/s.
+- Probe (8 short prompts, MTP 3, 128 tokens, greedy), before -> after:
+  x2 62.2 -> 65.3, x4 78.1 -> 85.0, x8 89.4 -> 101.3 tok/s; x8 step 127 -> 112 ms (draft 18.7 -> 8.4, verify
+  102.7 -> 98.0). Batched drafts alone gave x8 96.0 (draft 10.5).
+- Server (--sessions 8, 128K, greedy, 256 tokens), 1/2/4/8 seats: 52.9 / 71.7 / 90.8 / 103.7 tok/s aggregate
+  (was 52.8 / 67.3 / 83.3 / 91.5). api_test 5/5, cache_test 10/10, no WARN/ERROR.
+- Draft step at 8 seats is now ~8 ms GPU-busy: dense GEMV ~3 ms, grouped experts ~2 ms (distinct experts:
+  bandwidth), attention was 2 ms. Tools: build/batch_prof_draft.sh + bprof_draft.py (draft-phase kernels).
+- Next: dense multi-token GEMV with x in LDS (verify ~98 ms at 8 seats is mostly dense GEMV + experts).

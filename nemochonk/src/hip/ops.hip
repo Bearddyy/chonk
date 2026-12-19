@@ -2266,6 +2266,21 @@ __global__ __launch_bounds__(256) void IdxCompactKernel(IdxArgs a) {
   }
 }
 
+// Row t's session: its caches and position (AttnRowsArgs::groups).
+struct AttnRowSrc {
+  const std::uint8_t* kc;
+  const float* ks;
+  const std::uint8_t* vc;
+  const float* vs;
+  int ctx;
+};
+__device__ __forceinline__ AttnRowSrc AttnRow(const AttnRowsArgs& a, int t) {
+  if (!a.groups) return {a.kc, a.ks, a.vc, a.vs, a.pos0 + t + 1};
+  int g = 0;
+  while (g + 1 < a.groups && t >= a.g_r0[g + 1]) ++g;
+  return {a.g_kc[g], a.g_ks[g], a.g_vc[g], a.g_vs[g], a.g_pos0[g] + (t - a.g_r0[g]) + 1};
+}
+
 // Sparse MQA attention for T rows, one block per (row, chunk of kAttnChunk keys) with all heads (shared K/V
 // decode). Row t attends to keys 0..ctx-1 when ctx <= topk, else to its topk selected keys (ascending).
 // Per-head arithmetic as AttnChunkKernel / AttnCombineKernel.
@@ -2276,7 +2291,8 @@ __global__ __launch_bounds__(kAttnChunk) void AttnRowsKernel(AttnRowsArgs a) {
   __shared__ int pos[kAttnChunk];
   __shared__ float red[H][kAttnChunk / 32];
   const int c = blockIdx.x, t = blockIdx.y, j = threadIdx.x, lane = j & 31, wave = j >> 5;
-  const int ctx = a.pos0 + t + 1;
+  const AttnRowSrc src = AttnRow(a, t);
+  const int ctx = src.ctx;
   const bool dense = ctx <= a.topk;
   const int count = dense ? ctx : a.topk;
   if (c * kAttnChunk >= count) return;
@@ -2292,12 +2308,12 @@ __global__ __launch_bounds__(kAttnChunk) void AttnRowsKernel(AttnRowsArgs a) {
 #pragma unroll
   for (int h = 0; h < H; ++h) s[h] = -FLT_MAX;
   if (valid) {
-    const std::uint8_t* kr = a.kc + static_cast<std::size_t>(pos[j]) * D;
+    const std::uint8_t* kr = src.kc + static_cast<std::size_t>(pos[j]) * D;
     float acc[H];
 #pragma unroll
     for (int h = 0; h < H; ++h) acc[h] = 0.0f;
     for (int g = 0; g < D / 128; ++g) {
-      const float ks = a.ks[static_cast<std::size_t>(pos[j]) * (D / 128) + g];
+      const float ks = src.ks[static_cast<std::size_t>(pos[j]) * (D / 128) + g];
       float dg[H];
 #pragma unroll
       for (int h = 0; h < H; ++h) dg[h] = 0.0f;
@@ -2358,7 +2374,7 @@ __global__ __launch_bounds__(kAttnChunk) void AttnRowsKernel(AttnRowsArgs a) {
     for (int h = 0; h < H; ++h) acc[h] = 0.0f;
     for (int i = 0; i < n; ++i) {
       const std::size_t ps = static_cast<std::size_t>(pos[i]);
-      const float v = Fp8(a.vc[ps * D + d]) * a.vs[ps * (D / 128) + d / 128];
+      const float v = Fp8(src.vc[ps * D + d]) * src.vs[ps * (D / 128) + d / 128];
 #pragma unroll
       for (int h = 0; h < H; ++h) acc[h] = fmaf(p[h][i], v, acc[h]);
     }
@@ -2519,7 +2535,7 @@ __global__ __launch_bounds__(128) void AttnWmmaKernel(AttnRowsArgs a) {
 
 __global__ void AttnRowsCombineKernel(AttnRowsArgs a, int H, int D) {
   const int h = blockIdx.x, t = blockIdx.y;
-  const int ctx = a.pos0 + t + 1;
+  const int ctx = AttnRow(a, t).ctx;
   const int count = ctx <= a.topk ? ctx : a.topk;
   const int chunks = (count + kAttnChunk - 1) / kAttnChunk;
   const float* base = a.partial + (static_cast<std::size_t>(t) * H + h) * kMaxAttnChunks * (D + 2);
@@ -2939,7 +2955,10 @@ void AttentionRows(const AttnRowsArgs& a, hipStream_t stream) {
   static const char* mode = std::getenv("NEMOCHONK_ATTN");
   // NEMOCHONK_ATTN=chunks / =wmma forces one path for every T (A/B checks).
   const bool forced_wmma = mode && !std::strcmp(mode, "wmma"), forced_chunks = mode && !std::strcmp(mode, "chunks");
-  const bool wmma = a.path == 2 || (a.path == 0 && (forced_wmma || (a.T >= kAttnWmmaRows && !forced_chunks)));
+  if (a.groups < 0 || a.groups > kMaxAttnGroups || (a.groups && (a.g_r0[0] != 0 || a.g_r0[a.groups] != a.T)))
+    throw std::invalid_argument("AttentionRows: groups");
+  const bool wmma = !a.groups &&
+                    (a.path == 2 || (a.path == 0 && (forced_wmma || (a.T >= kAttnWmmaRows && !forced_chunks))));
   if (wmma) {
     AttnWmmaKernel<16, 256><<<a.T, 128, 0, stream>>>(a);
     LAUNCH_CHECK("AttentionRows");

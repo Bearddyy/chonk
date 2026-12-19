@@ -447,7 +447,7 @@ class Runner final : public ext::HipTextModelRunner {
     for (std::size_t i = 0; i < decodes.size(); ++i) {
       try {
         if (decodes[i].max_tokens == 0) continue;
-        specs[i].emplace(Begin(decodes[i].state.get(), decodes[i].max_tokens, decodes[i].sampler.get()));
+        specs[i].emplace(Begin(decodes[i].state.get(), decodes[i].max_tokens, decodes[i].sampler.get(), true));
         if (specs[i]->done) {
           steps[i] = std::move(specs[i]->step);
           specs[i].reset();
@@ -455,6 +455,42 @@ class Runner final : public ext::HipTextModelRunner {
       } catch (...) {
         steps[i].failure = std::current_exception();
         specs[i].reset();
+      }
+    }
+    // Greedy MTP drafts of all the requests together (one MTP pass per draft step).
+    std::vector<std::size_t> drafting;
+    for (std::size_t i = 0; i < decodes.size(); ++i)
+      if (specs[i] && specs[i]->draft_n) drafting.push_back(i);
+    if (!drafting.empty()) {
+      std::vector<Engine::DraftItem> ditems;
+      for (const auto i : drafting) {
+        Spec& sp = *specs[i];
+        ditems.push_back({sp.s->session, sp.cand[0], sp.draft_n, sp.cand.data() + 1, sp.probs.data()});
+      }
+      std::exception_ptr failed;
+      try {
+        if (ditems.size() == 1)
+          engine_->Draft(*ditems[0].s, ditems[0].t0, ditems[0].n, ditems[0].drafts, {}, ditems[0].probs);
+        else
+          engine_->DraftBatch(ditems);
+      } catch (...) {
+        failed = std::current_exception();
+      }
+      for (const auto i : drafting) {
+        if (failed) {
+          steps[i] = {};
+          steps[i].failure = failed;
+          specs[i]->s->Invalidate();
+          specs[i].reset();
+          continue;
+        }
+        try {
+          Plan(*specs[i]);
+        } catch (...) {
+          steps[i] = {};
+          steps[i].failure = std::current_exception();
+          specs[i].reset();
+        }
       }
     }
     std::vector<std::size_t> live;
@@ -523,6 +559,8 @@ class Runner final : public ext::HipTextModelRunner {
     bool done = false;  // complete without a verify
     std::array<std::int32_t, Engine::kMaxVerify> cand{};
     int m = 0, copies = 0;  // drafts to verify (rows m + 1); copied proposals
+    int n = 0;              // drafts made
+    int draft_n = 0;        // Begin(defer): greedy drafts still to make
     std::size_t copy_start = 0;
     bool track = false, greedy = false;
     std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
@@ -532,7 +570,9 @@ class Runner final : public ext::HipTextModelRunner {
   };
   // The step up to its verify: the next token, then the drafts (or copies) and the rows to verify. done: the step
   // is complete without a verify (a stop, a plain step, or no room for drafts).
-  Spec Begin(ext::TextRunnerState& state, std::size_t max_tokens, sampling::SamplerState& sampler) const {
+  // defer: a greedy MTP draft is left to the caller (sp.draft_n > 0: Engine::DraftBatch, then Plan).
+  Spec Begin(ext::TextRunnerState& state, std::size_t max_tokens, sampling::SamplerState& sampler,
+             bool defer = false) const {
     Spec sp;
     auto& s = Get(state);
     sp.s = &s;
@@ -569,6 +609,7 @@ class Runner final : public ext::HipTextModelRunner {
     const auto t0 = first.token;
     step.selections.push_back(std::move(first));
     const int n = std::min<int>({drafts_, static_cast<int>(std::min<std::size_t>(max_tokens - 1, 64)), room - 1});
+    sp.n = n;
     if (s.ended || n < 1) {
       sampler.CopyDrawStateFrom(work);
       Advance(state, t0);
@@ -611,6 +652,9 @@ class Runner final : public ext::HipTextModelRunner {
     sp.p_d0 = StepProf::Clock::now();
     if (copies) {
       // a copied proposal is a point mass: accepted with the target's probability of it
+    } else if (greedy && defer) {
+      sp.draft_n = n;
+      return sp;
     } else if (greedy) {
       engine_->Draft(ss, cand[0], n, cand.data() + 1, {}, probs.data());
     } else {
@@ -623,18 +667,28 @@ class Runner final : public ext::HipTextModelRunner {
         return static_cast<std::int32_t>(d);
       });
     }
+    Plan(sp);
+    return sp;
+  }
+  // After the drafts: the rows to verify and the head margin.
+  void Plan(Spec& sp) const {
+    State& s = *sp.s;
+    const std::size_t vocab = static_cast<std::size_t>(engine_->Cfg().vocab);
+    const int copies = sp.copies;
+    auto& cand = sp.cand;
+    auto& probs = sp.probs;
+    sp.draft_n = 0;
     // Verify only the drafts likely enough to be accepted (each verified row costs ~5 ms).
     static const float conf = [] {
       const char* v = std::getenv("NEMOCHONK_MTP_CONF");
       return v ? std::strtof(v, nullptr) : kDefaultMtpConf;
     }();
-    int m = copies ? copies : Engine::DraftsToVerify(probs.data(), n, conf);
+    int m = copies ? copies : Engine::DraftsToVerify(probs.data(), sp.n, conf);
     for (int k = 0; k < m; ++k)  // the framing stand-ins are never proposed (the target's selection decides them)
       if (cand[k + 1] == kEndCall || cand[k + 1] == kNextCall) m = k;
     sp.m = m;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
-    sp.margin = HeadMargin(work);
-    return sp;
+    sp.margin = HeadMargin(*sp.work);
   }
   // The step after its verify (with head margin `margin`, at most as large as sp.margin): acceptance and commit.
   ext::TextDecodeStep Finish(Spec& sp, double margin) const {

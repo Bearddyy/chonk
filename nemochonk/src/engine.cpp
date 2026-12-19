@@ -749,6 +749,8 @@ struct Scratch {
   std::int32_t* IMGPOS = nullptr;
   std::int32_t* TOKM = nullptr;
   float* PROBM = nullptr;  // draft probabilities [kMaxVerify]
+  std::int32_t* TOKB = nullptr;  // DraftBatch tokens [kMaxVerify][kMaxBatchRows]
+  float* PROBB = nullptr;        // DraftBatch probabilities [kMaxVerify][kMaxBatchRows]
   float* COARSE = nullptr;  // head screening: coarse scores [kMaxVerify][vocab], seeds [kMaxVerify][kHeadSeeds + 1]
   float* HPEAKS = nullptr;
   std::uint32_t* HKEPT = nullptr;  // [kMaxVerify]
@@ -832,11 +834,13 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->ILIST = u(static_cast<std::size_t>(s->istored_rows) * capacity);
   s->ILCOUNT = u(2 * static_cast<std::size_t>(s->istored_rows));  // list counts, then pair counts
   Check(hipMemset(s->ILCOUNT, 0, 2 * static_cast<std::size_t>(s->istored_rows) * 4), "scratch");
-  s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(D);
+  s->CAT = b(T * 2 * D), s->MS = b(T * D), s->HP = b(D), s->HM = b(Engine::kMaxBatchRows * D);
   s->IMG = b(T * D);
   s->IMGPOS = static_cast<std::int32_t*>(s->mem.Get(T * 4));
   s->TOKM = static_cast<std::int32_t*>(s->mem.Get(64));
   s->PROBM = static_cast<float*>(s->mem.Get(64));
+  s->TOKB = static_cast<std::int32_t*>(s->mem.Get(4 * Engine::kMaxVerify * Engine::kMaxBatchRows));
+  s->PROBB = static_cast<float*>(s->mem.Get(4 * Engine::kMaxVerify * Engine::kMaxBatchRows));
   const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
   s->GHIST = f(static_cast<std::size_t>(c.n_gdp) * (Engine::kMaxVerify - 1) * hvk);
   s->CHIST = b(static_cast<std::size_t>(c.n_gdp) * (3 + Engine::kMaxVerify) * C);
@@ -953,6 +957,82 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
   Check(hipMemcpyAsync(drafts, x->TOKM + 1, 4 * n, hipMemcpyDeviceToHost, st), "draft");
   if (probs && !pick) Check(hipMemcpyAsync(probs, x->PROBM, 4 * n, hipMemcpyDeviceToHost, st), "draft");
   Check(hipStreamSynchronize(st), "draft");
+}
+
+void Engine::DraftBatch(std::span<const DraftItem> items) {
+  if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
+  const int G = static_cast<int>(items.size());
+  if (G < 1 || G > kMaxBatchRows) throw std::invalid_argument("nemochonk: draft batch size");
+  int cap = 0;
+  for (int i = 0; i < G; ++i) {
+    const DraftItem& it = items[i];
+    Session& s = *it.s;
+    if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
+    if (it.n < 1 || it.n >= kMaxVerify || s.pos + it.n > s.capacity)
+      throw std::invalid_argument("nemochonk: draft count");
+    if (it.t0 < 0 || it.t0 >= cfg_.vocab) throw std::invalid_argument("nemochonk: token id out of range");
+    for (int j = 0; j < i; ++j)
+      if (items[j].s == it.s) throw std::invalid_argument("nemochonk: session twice in a draft batch");
+    cap = std::max(cap, s.capacity);
+  }
+  const Config& c = cfg_;
+  const int Dm = c.dim;
+  const MtpW& t = m_->mtp;
+  Scratch* x = GetScratch(c, cap);
+  EnsureBatchScratch(c, x);
+  hipStream_t st = stream_;
+  // Rows by draft count, longest first: the sessions still drafting at step k are rows 0 .. active(k) - 1.
+  std::vector<int> order(G);
+  for (int i = 0; i < G; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return items[a].n > items[b].n; });
+  constexpr int L = kMaxBatchRows;
+  std::array<std::int32_t, L> t0{};
+  for (int r = 0; r < G; ++r) {
+    const DraftItem& it = items[order[r]];
+    Session& s = *it.s;
+    if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(it.n));
+    gpu::WideRead(s.frontier, 1, c.streams, Dm, m_->ro_rf, m_->final_norm, c.norm_eps,
+                  x->HPB + static_cast<std::size_t>(r) * Dm, st);
+    t0[r] = it.t0;
+  }
+  Check(hipMemcpyAsync(x->TOKB, t0.data(), 4 * G, hipMemcpyHostToDevice, st), "draft");
+  const std::size_t ld = t.head_n ? static_cast<std::size_t>(t.head_n) + kMaxDraftExtra : c.vocab;
+  const int steps = items[order[0]].n;
+  std::vector<RowGroup> groups;
+  for (int k = 0; k < steps; ++k) {
+    int A = 0;
+    while (A < G && items[order[A]].n > k) ++A;
+    gpu::RmsNormRows(m_->emb, Dm, x->TOKB + k * L, A, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
+    gpu::RmsNormRows(k ? x->HM : x->HPB, Dm, nullptr, A, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
+    groups.clear();
+    for (int r = 0; r < A; ++r) {
+      Session& s = *items[order[r]].s;
+      groups.push_back({&s, r, 1, s.pos + k, x->HPB + static_cast<std::size_t>(r) * Dm});
+    }
+    MtpPass(groups, A, true, false, x->LOGITS, ld);
+    for (int r = 0; r < A; ++r) {
+      Session& s = *groups[r].s;
+      float* row = x->LOGITS + r * ld;
+      std::int32_t* out = x->TOKB + (k + 1) * L + r;
+      if (t.head_n)
+        gpu::Argmax(row, t.head_n + static_cast<int>(s.draft_extra_ids.size()), out, st, s.draft_map,
+                    x->PROBB + k * L + r);
+      else
+        gpu::Argmax(row, c.vocab, out, st, nullptr, x->PROBB + k * L + r);
+    }
+  }
+  std::array<std::int32_t, kMaxVerify * L> tok{};
+  std::array<float, kMaxVerify * L> prob{};
+  Check(hipMemcpyAsync(tok.data(), x->TOKB, 4 * (steps + 1) * L, hipMemcpyDeviceToHost, st), "draft");
+  Check(hipMemcpyAsync(prob.data(), x->PROBB, 4 * steps * L, hipMemcpyDeviceToHost, st), "draft");
+  Check(hipStreamSynchronize(st), "draft");
+  for (int r = 0; r < G; ++r) {
+    const DraftItem& it = items[order[r]];
+    for (int k = 0; k < it.n; ++k) {
+      it.drafts[k] = tok[(k + 1) * L + r];
+      if (it.probs) it.probs[k] = prob[k * L + r];
+    }
+  }
 }
 
 bool Engine::CanScreenHead() const { return m_->head_radius != nullptr; }
@@ -1204,7 +1284,11 @@ struct PassOps {
       return !(e && *e == '0');
     }();
     const std::size_t qrow = static_cast<std::size_t>(c.idx_heads) * c.idx_dim;
-    for (const RowGroup& g : groups) {  // top-k and attention per session (scratch reused in stream order)
+    // Top-k per session (scratch reused in stream order; selections at the rows' offsets), then one attention
+    // launch over every session's rows (each row's result as from a launch for its session alone).
+    const bool one_attn = groups.size() > 1 && !prompt && groups.size() <= gpu::kMaxAttnGroups;
+    gpu::AttnRowsArgs all{};
+    for (const RowGroup& g : groups) {
       Session& s = *g.s;
       gpu::IdxArgs ia{};
       ia.q8 = x->Q8 + g.r0 * qrow;
@@ -1228,7 +1312,19 @@ struct PassOps {
       ia.list = x->ILIST;
       ia.list_count = x->ILCOUNT;
       if (pairs) ia.list2_count = x->ILCOUNT + x->istored_rows;
+      if (one_attn) ia.sel = x->ISEL + static_cast<std::size_t>(g.r0) * c.idx_topk;
       gpu::IndexerTopK(ia, st);
+      if (one_attn) {
+        const int i = all.groups++;
+        all.g_r0[i] = g.r0;
+        all.g_r0[i + 1] = g.r0 + g.T;
+        all.g_pos0[i] = g.pos0;
+        all.g_kc[i] = s.kc[slot];
+        all.g_ks[i] = s.ks[slot];
+        all.g_vc[i] = s.vc[slot];
+        all.g_vs[i] = s.vs[slot];
+        continue;
+      }
       gpu::AttnRowsArgs ar{};
       ar.q = x->QKV + static_cast<std::size_t>(g.r0) * QKVW;
       ar.ldq = QKVW;
@@ -1248,6 +1344,21 @@ struct PassOps {
       ar.ldo = qd;
       if (prompt) ar.path = 2;
       gpu::AttentionRows(ar, st);
+    }
+    if (one_attn) {
+      all.q = x->QKV;
+      all.ldq = QKVW;
+      all.H = c.n_heads;
+      all.D = c.head_dim;
+      all.T = T;
+      all.topk = c.idx_topk;
+      all.sel = x->ISEL;
+      all.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+      all.partial = x->APART;
+      all.out = x->AO;
+      all.ldo = qd;
+      all.path = 1;
+      gpu::AttentionRows(all, st);
     }
     gemv(w.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
   }
@@ -1321,7 +1432,8 @@ struct PassOps {
 };
 }  // namespace
 
-void Engine::MtpPass(std::span<const RowGroup> groups, int T, bool full, bool prompt) {
+void Engine::MtpPass(std::span<const RowGroup> groups, int T, bool full, bool prompt, float* head_out,
+                     std::size_t head_ld) {
   const Config& c = cfg_;
   Scratch* x = GetScratch(c, MaxCapacity(groups));
   const PassOps ops{c, x, stream_, T, prompt, groups, T <= gpu::kGemvMaxTokens && groups.size() > 1
@@ -1340,8 +1452,7 @@ void Engine::MtpPass(std::span<const RowGroup> groups, int T, bool full, bool pr
   gpu::WideStep(a, T, stream_);
   ops.Dsa(t.dsa, c.n_dsa, !full);
   if (!full) return;
-  if (groups.size() != 1 || T != 1) throw std::logic_error("MtpPass: full passes are single rows");
-  Session& s = *groups[0].s;
+  if (static_cast<int>(groups.size()) != T) throw std::logic_error("MtpPass: full passes are one row per group");
   a.u = x->M;
   a.ret = a.wr = t.one;
   a.reads = 1;
@@ -1351,24 +1462,30 @@ void Engine::MtpPass(std::span<const RowGroup> groups, int T, bool full, bool pr
   a.u = x->RT;
   a.u2 = x->SO;
   a.out[0] = {t.one, t.out_norm, x->HM, false};
-  if (T != 1) throw std::logic_error("MtpPass: full passes are single rows");
   gpu::WideStep(a, T, stream_);
-  if (t.head_n) {  // draft-vocabulary logits into row 1 of LOGITS (row 0 gets the expanded vocabulary if needed)
-    ops.gemv(t.head, x->HM, Dm, x->LOGITS + c.vocab, t.head_n, gpu::Epi::kF32, false, 1);
-    if (const int extra = static_cast<int>(s.draft_extra_ids.size())) {
-      gpu::GemvArgs g;
-      g.m = t.head_full;
-      g.m.n = extra;
-      g.row_ids = s.draft_map + t.head_n;
-      g.x = x->HM;
-      g.ldx = Dm;
-      g.out = x->LOGITS + c.vocab + t.head_n;
-      g.ldo = 0;
-      g.epi = gpu::Epi::kF32;
-      gpu::Gemv(g, stream_);
+  if (t.head_n) {  // draft-vocabulary logits (single row: row 1 of LOGITS; row 0 gets the expanded vocabulary)
+    float* out = head_out ? head_out : x->LOGITS + c.vocab;
+    const int ldo = T == 1 ? t.head_n : static_cast<int>(head_ld);
+    ops.gemv(t.head, x->HM, Dm, out, ldo, gpu::Epi::kF32, false, T);
+    for (int r = 0; r < T; ++r) {
+      const Session& s = *groups[r].s;
+      if (const int extra = static_cast<int>(s.draft_extra_ids.size())) {
+        gpu::GemvArgs g;
+        g.m = t.head_full;
+        g.m.n = extra;
+        g.row_ids = s.draft_map + t.head_n;
+        g.x = x->HM + static_cast<std::size_t>(r) * Dm;
+        g.ldx = Dm;
+        g.out = out + static_cast<std::size_t>(r) * ldo + t.head_n;
+        g.ldo = 0;
+        g.epi = gpu::Epi::kF32;
+        gpu::Gemv(g, stream_);
+      }
     }
-  } else
-    ops.gemv(t.head.w ? t.head : m_->head, x->HM, Dm, x->LOGITS, c.vocab, gpu::Epi::kF32, false, 1);
+  } else {
+    ops.gemv(t.head.w ? t.head : m_->head, x->HM, Dm, head_out ? head_out : x->LOGITS,
+             T == 1 ? c.vocab : static_cast<int>(head_ld), gpu::Epi::kF32, false, T);
+  }
 }
 
 void Engine::NoteDraftTokens(Session& s, const std::int32_t* tokens, int T) {

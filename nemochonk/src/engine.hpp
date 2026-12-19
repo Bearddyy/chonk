@@ -149,6 +149,16 @@ class Engine {
   // probs (greedy only): the draft head's probability of each draft (softmax over the draft vocabulary).
   void Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
              const std::function<std::int32_t(const float*, int)>& pick = {}, float* probs = nullptr);
+  // Greedy Draft for several sessions (at most kMaxBatchRows): each draft step is one MTP pass over the sessions
+  // that still need drafts, so each MTP weight is read once per step for all of them.
+  struct DraftItem {
+    Session* s = nullptr;
+    std::int32_t t0 = 0;
+    int n = 0;
+    std::int32_t* drafts = nullptr;  // [n], host
+    float* probs = nullptr;          // [n], host (may be null)
+  };
+  void DraftBatch(std::span<const DraftItem> items);
   // How many of n drafts to verify: the longest prefix whose cumulative draft probability is >= threshold
   // (each verified row costs about a quarter of a token; rows unlikely to be accepted are not worth it).
   static int DraftsToVerify(const float* probs, int n, float threshold) {
@@ -190,7 +200,9 @@ class Engine {
              const std::function<void(const BlockDump&)>& dump);
   // The MTP layer over the groups' rows (T in all), whose input rows the caller has put in scratch. full (one
   // group of one row): through the head (logits of the row, its hidden state); else only the rows' keys.
-  void MtpPass(std::span<const RowGroup> groups, int T, bool full, bool prompt);
+  // Full passes over several groups (one row each, DraftBatch) write row r's head logits at head_out + r * head_ld.
+  void MtpPass(std::span<const RowGroup> groups, int T, bool full, bool prompt, float* head_out = nullptr,
+               std::size_t head_ld = 0);
   void NoteDraftTokens(Session& s, const std::int32_t* tokens, int T);
   void MtpFrontierHidden(Session& s);
   void ApplyImages(Session& s, int pos0, int T);

@@ -158,9 +158,11 @@ int main(int argc, char** argv) {
         std::vector<float> logits, vl;
         std::vector<std::int32_t> out;
         std::int32_t cand[Engine::kMaxVerify];
-        int m = 0;
+        int m = 0, n = 0;
+        float pr[Engine::kMaxVerify];
         bool done = false;
       };
+      std::size_t draft_total = 0, draft_diff = 0;
       auto run = [&](std::vector<int> ids, bool together) {
         std::vector<Lane> L(ids.size());
         for (std::size_t j = 0; j < ids.size(); ++j) {
@@ -185,12 +187,32 @@ int main(int argc, char** argv) {
               continue;
             }
             l.cand[0] = t;
-            float pr[Engine::kMaxVerify];
-            e.Draft(*l.s, t, n, l.cand + 1, {}, pr);
-            l.m = Engine::DraftsToVerify(pr, n, conf);
+            l.n = n;
             act.push_back(&l);
           }
           if (act.empty()) break;
+          // Drafts: one Engine::DraftBatch for all lanes when batched (BATCH_SERIAL_DRAFTS: per lane);
+          // BATCH_DRAFT_CHECK: also per lane, counting drafts that differ.
+          static const bool serial_drafts = std::getenv("BATCH_SERIAL_DRAFTS") != nullptr;
+          static const bool check = std::getenv("BATCH_DRAFT_CHECK") != nullptr;
+          if (together && act.size() > 1 && !serial_drafts) {
+            std::vector<Engine::DraftItem> di;
+            for (auto* l : act) di.push_back({l->s.get(), l->cand[0], l->n, l->cand + 1, l->pr});
+            e.DraftBatch(di);
+            if (check)
+              for (auto* l : act) {
+                std::int32_t c2[Engine::kMaxVerify];
+                float p2[Engine::kMaxVerify];
+                e.Draft(*l->s, l->cand[0], l->n, c2, {}, p2);
+                for (int k = 0; k < l->n; ++k) {
+                  ++draft_total;
+                  if (c2[k] != l->cand[k + 1] || p2[k] != l->pr[k]) ++draft_diff;
+                }
+              }
+          } else {
+            for (auto* l : act) e.Draft(*l->s, l->cand[0], l->n, l->cand + 1, {}, l->pr);
+          }
+          for (auto* l : act) l->m = Engine::DraftsToVerify(l->pr, l->n, conf);
           int R = 0;
           for (auto* l : act) R += l->m + 1;
           while (act.size() > 1 && R > Engine::kMaxBatchRows) {
@@ -250,6 +272,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "prompt %d (%zu tokens): %s (first difference at %zu of %zu)\n", i, prompts[i].size(),
                      same ? "identical" : "DIFFERENT", k, ref[i].size());
       }
+      if (draft_total) std::fprintf(stderr, "draft check: %zu of %zu drafts differ from Draft\n", draft_diff, draft_total);
       std::printf("{\"batch_mismatches\": %d}\n", bad);
       return bad ? 1 : 0;
     }

@@ -252,6 +252,7 @@ inline constexpr int kIdxStoredRows = 64;
 void IndexerTopK(const IdxArgs& a, hipStream_t stream);
 
 inline constexpr int kMaxAttnChunks = 16;  // topk <= 16 * 128
+inline constexpr int kMaxAttnGroups = 16;  // AttnRowsArgs::groups
 inline constexpr int kAttnWmmaRows = 64;  // AttentionRows: rows from which one WMMA block per row is used
 struct AttnRowsArgs {
   const bf16* q;  // [T][ldq], heads at h * D
@@ -267,6 +268,16 @@ struct AttnRowsArgs {
   bf16* out;                // [T][ldo]
   int ldo;
   int path = 0;             // 0 auto, 1 split-chunk kernels, 2 WMMA row kernel
+  // groups > 0: the rows belong to several sessions (split-chunk kernels only). Group i has rows
+  // [g_r0[i], g_r0[i + 1]) at positions g_pos0[i].. and its own caches; pos0 / kc / ks / vc / vs are unused.
+  // Each row's result is the same as from a call for its group alone.
+  int groups = 0;
+  int g_r0[kMaxAttnGroups + 1] = {};
+  int g_pos0[kMaxAttnGroups] = {};
+  const std::uint8_t* g_kc[kMaxAttnGroups] = {};
+  const float* g_ks[kMaxAttnGroups] = {};
+  const std::uint8_t* g_vc[kMaxAttnGroups] = {};
+  const float* g_vs[kMaxAttnGroups] = {};
 };
 void AttentionRows(const AttnRowsArgs& a, hipStream_t stream);
 

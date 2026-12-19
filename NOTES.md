@@ -847,3 +847,5 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   runner single and batched-of-one paths pass NEMOCHONK_MTP_CONF. Probe single path (DRAFT_ALL=1 = old), tokens
   identical on all 5 prompts: regress 70.1 -> 70.9, p0 56.8 -> 57.8, p1 46.0 -> 47.6, p2 57.8 -> 58.4, p3 63.6 ->
   64.6 tok/s. Server 1 / 8 seats 53.7 / 120.6 tok/s; api 5/5, cache 10/10. Script: build/single_ab.sh.
+- Tried GEMV token split P = 4 (4 waves per row set, a quarter of the tokens each, S <= 2): 16-row 18432x3072
+  q8 422-429 -> 488-494 us, fp8 462-471 -> 547-559; bf16/fp4 and 3072x4096 within noise. Dropped (reverted).

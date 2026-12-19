@@ -737,4 +737,10 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   backup ~/repos/llama-swap/config.yaml.bak-pre-sessions; uncensored entry unchanged). Pinned d0a71e6. 4
   concurrent 300-token requests through llama-swap: ~20 tok/s each, 75.6 tok/s aggregate incl. prefill; host
   memory used 94 GB of 124 while loaded (30 GB available).
+- GPU reads of CPU-cached data (build/l3test/l3.hip, l3c.hip): a buffer hot in a CPU L3 reads at 55-93 GB/s on the
+  GPU (DRAM-cold 170-243, GPU-cache re-read 600-1030 for 8-24 MB). It is extra bandwidth, not a DRAM round trip:
+  a 1 GB DRAM stream keeps 232-235 GB/s (alone 230-239) while other blocks re-read a 16 MB host buffer at ~50 GB/s.
+  But L3 is 2 x 32 MB vs 5.5 GB per step (~1% of bytes), and the GPU's own cache serves reused data far faster.
+- NPU present: /dev/accel/accel0 (crw-rw-rw-), amdxdna loaded (kernel 7.1.8), firmware 17f0_10/11; no userspace
+  (XRT/toolchain) installed.
 

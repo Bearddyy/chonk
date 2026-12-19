@@ -790,4 +790,6 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   (was 52.8 / 67.3 / 83.3 / 91.5). api_test 5/5, cache_test 10/10, no WARN/ERROR.
 - Draft step at 8 seats is now ~8 ms GPU-busy: dense GEMV ~3 ms, grouped experts ~2 ms (distinct experts:
   bandwidth), attention was 2 ms. Tools: build/batch_prof_draft.sh + bprof_draft.py (draft-phase kernels).
+- Pinned c754ddf for llama-swap (previous binary kept as dist/gufo.d0a71e6). Through llama-swap (--sessions 4):
+  4 concurrent 300-token requests 21.5-25.4 tok/s each, 82.9 aggregate incl. prefill (was 75.6).
 - Next: dense multi-token GEMV with x in LDS (verify ~98 ms at 8 seats is mostly dense GEMV + experts).

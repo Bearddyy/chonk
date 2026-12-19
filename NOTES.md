@@ -815,3 +815,8 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   68.6 -> 70.4 tok/s (verify rows use the split too).
 - Server (--sessions 8, 128K, greedy, 256 tokens), 1/2/4/8 seats: 53.4 / 72.8 / 96.3 / 118.9 tok/s aggregate
   (was 52.9 / 71.7 / 90.8 / 103.7). api_test 5/5, cache_test 10/10.
+- Pinned 14a2475 for llama-swap: answer 51; 4 concurrent 300-token requests 22.6-26.7 tok/s each, 86.6
+  aggregate incl. prefill (was 82.9).
+- Next candidates: grouped experts at 8 seats (~36 ms/step, near bandwidth: distinct experts); GDP recurrence per
+  group (~3 ms/step, 7168 launches per 45 steps: one launch over groups like attention); per-group Argmax/extras
+  in DraftBatch.

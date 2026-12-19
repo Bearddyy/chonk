@@ -1394,10 +1394,20 @@ __global__ void LayerNormKernel(const bf16* x, int ldx, int D, const bf16* w, co
 
 // ---------------------------------------------------------------- GDP
 
+template <bool G>
 __global__ void GdpConvKernel(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* state, bf16* y,
-                              bf16* hist) {
+                              bf16* hist, GdpGroups gg) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
+  if constexpr (G) {
+    const int i = blockIdx.y;
+    const std::size_t r0 = static_cast<std::size_t>(gg.r0[i]);
+    proj += r0 * ldp;
+    y += r0 * C;
+    T = gg.T[i];
+    state = gg.conv[i];
+    hist = gg.chist[i];
+  }
   float s0 = Bf(state[c]), s1 = Bf(state[C + c]), s2 = Bf(state[2 * C + c]);
   if (hist) {
     for (int j = 0; j < 3; ++j) hist[static_cast<std::size_t>(j) * C + c] = state[j * C + c];
@@ -1422,8 +1432,8 @@ __global__ void GdpConvKernel(const bf16* proj, int ldp, int T, int C, const flo
 }
 
 // One block (256 threads) per head. Thread t owns state row t/4, columns (t%4)*32..+32.
-template <int K, int V, int U>
-__global__ __launch_bounds__(256) void GdpRecurrenceKernel(GdpArgs a) {
+template <int K, int V, int U, bool G>
+__global__ __launch_bounds__(256) void GdpRecurrenceKernel(GdpArgs a, GdpGroups gg) {
   static_assert(V * 4 == 256 && K == 128, "layout");
   __shared__ float qn[K];
   __shared__ float kn[U][K];
@@ -1432,6 +1442,16 @@ __global__ __launch_bounds__(256) void GdpRecurrenceKernel(GdpArgs a) {
   const int h = blockIdx.x, tid = threadIdx.x, r = tid >> 2, c0 = (tid & 3) * 32;
   const int H = a.H;
   const int C = H * K + H * U * K + H * U * V;
+  if constexpr (G) {
+    const int i = blockIdx.y;
+    const std::size_t r0 = static_cast<std::size_t>(gg.r0[i]);
+    a.y += r0 * C;
+    a.db += r0 * a.ldd;
+    a.out += r0 * H * V;
+    a.T = gg.T[i];
+    a.state = gg.state[i];
+    a.hist = gg.hist[i];
+  }
   float* st = a.state + static_cast<std::size_t>(h) * V * K + r * K + c0;
   float S[32];
 #pragma unroll
@@ -2825,24 +2845,70 @@ void RmsNormRows(const bf16* x, int ldx, const std::int32_t* ids, int T, int D, 
 
 void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* conv_state, bf16* y, hipStream_t stream,
              bf16* hist) {
-  GdpConvKernel<<<(C + 255) / 256, 256, 0, stream>>>(proj, ldp, T, C, cw, conv_state, y, hist);
+  GdpConvKernel<false><<<(C + 255) / 256, 256, 0, stream>>>(proj, ldp, T, C, cw, conv_state, y, hist, GdpGroups{});
   LAUNCH_CHECK("GdpConv");
 }
 
-void GdpRecurrence(const GdpArgs& a, hipStream_t stream) {
-  if (a.K != 128 || a.V != 64 || a.U != 3) throw std::invalid_argument("GdpRecurrence: unsupported shape");
+static void CheckGdpGroups(const GdpGroups& g) {
+  if (g.n < 1 || g.n > kMaxGdpGroups) throw std::invalid_argument("GdpGroups: count");
+  for (int i = 0; i < g.n; ++i)
+    if (g.T[i] < 1 || g.r0[i] < 0 || !g.state[i] || !g.conv[i]) throw std::invalid_argument("GdpGroups: group");
+}
+
+void GdpConvGroups(const bf16* proj, int ldp, int C, const float* cw, bf16* y, const GdpGroups& g,
+                   hipStream_t stream) {
+  CheckGdpGroups(g);
+  GdpConvKernel<true><<<dim3((C + 255) / 256, g.n), 256, 0, stream>>>(proj, ldp, 0, C, cw, nullptr, y, nullptr, g);
+  LAUNCH_CHECK("GdpConvGroups");
+}
+
+static bool GdpPrepPath(const GdpArgs& a) {
   static const int rows_from = [] {
     const char* e = std::getenv("NEMOCHONK_GDP_ROWS_FROM");  // tokens from which the two-step path is used
     return e ? std::atoi(e) : 16;
   }();
-  if (a.prep && (a.T >= rows_from || a.rows_path) && !a.hist) {
+  return a.prep && (a.T >= rows_from || a.rows_path) && !a.hist;
+}
+
+void GdpRecurrence(const GdpArgs& a, hipStream_t stream) {
+  if (a.K != 128 || a.V != 64 || a.U != 3) throw std::invalid_argument("GdpRecurrence: unsupported shape");
+  if (GdpPrepPath(a)) {
     GdpPrepKernel<<<dim3(a.T, a.H), 128, 0, stream>>>(a);
     GdpRowsKernel<<<dim3(a.H, a.V / 8), 32, 0, stream>>>(a);
     LAUNCH_CHECK("GdpRecurrence");
     return;
   }
-  GdpRecurrenceKernel<128, 64, 3><<<a.H, 256, 0, stream>>>(a);
+  GdpRecurrenceKernel<128, 64, 3, false><<<a.H, 256, 0, stream>>>(a, GdpGroups{});
   LAUNCH_CHECK("GdpRecurrence");
+}
+
+void GdpRecurrenceGroups(const GdpArgs& a, const GdpGroups& g, hipStream_t stream) {
+  if (a.K != 128 || a.V != 64 || a.U != 3) throw std::invalid_argument("GdpRecurrence: unsupported shape");
+  CheckGdpGroups(g);
+  const std::size_t C = static_cast<std::size_t>(a.H) * (a.K + a.U * a.K + a.U * a.V);
+  bool prep = false;
+  for (int i = 0; i < g.n; ++i) {
+    GdpArgs b = a;
+    b.T = g.T[i];
+    b.hist = g.hist[i];
+    prep = prep || GdpPrepPath(b);
+  }
+  if (prep) {  // the prep path's scratch is per launch: one group at a time
+    for (int i = 0; i < g.n; ++i) {
+      GdpArgs b = a;
+      const std::size_t r0 = static_cast<std::size_t>(g.r0[i]);
+      b.y += r0 * C;
+      b.db += r0 * a.ldd;
+      b.out += r0 * a.H * a.V;
+      b.T = g.T[i];
+      b.state = g.state[i];
+      b.hist = g.hist[i];
+      GdpRecurrence(b, stream);
+    }
+    return;
+  }
+  GdpRecurrenceKernel<128, 64, 3, true><<<dim3(a.H, g.n), 256, 0, stream>>>(a, g);
+  LAUNCH_CHECK("GdpRecurrenceGroups");
 }
 
 void GdpGateNorm(const bf16* o, const bf16* z, int ldz, int T, int H, int V, const float* w, float eps, bf16* out,

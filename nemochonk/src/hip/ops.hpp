@@ -171,6 +171,23 @@ struct GdpArgs {
 };
 inline constexpr std::size_t kGdpPrepBytes = 1296;  // per token and head (K = 128, U = 3)
 void GdpRecurrence(const GdpArgs& a, hipStream_t stream);
+// Several sessions' decode rows in one launch each (blockIdx.y = group). The base pointers (proj, y, a.y, a.db,
+// a.out) address row 0 of the batch; group i owns rows [r0[i], r0[i] + T[i]) and its own states. Per block the
+// work is exactly that of the per-session launch, so results are bit-identical.
+inline constexpr int kMaxGdpGroups = 16;
+struct GdpGroups {
+  int n = 0;
+  int r0[kMaxGdpGroups];
+  int T[kMaxGdpGroups];
+  float* state[kMaxGdpGroups];  // recurrent state [H][V][K]
+  float* hist[kMaxGdpGroups];   // recurrence history, or nullptr
+  bf16* conv[kMaxGdpGroups];    // conv state [3][C]
+  bf16* chist[kMaxGdpGroups];   // conv history, or nullptr
+};
+void GdpConvGroups(const bf16* proj, int ldp, int C, const float* cw, bf16* y, const GdpGroups& g,
+                   hipStream_t stream);
+// Falls back to per-group launches when a group would take the two-step (prep) path.
+void GdpRecurrenceGroups(const GdpArgs& a, const GdpGroups& g, hipStream_t stream);
 // out[t][h*V+i] = bf16(rmsnorm_h(o * silu(z)) * w)
 void GdpGateNorm(const bf16* o, const bf16* z, int ldz, int T, int H, int V, const float* w, float eps,
                  bf16* out, hipStream_t stream);

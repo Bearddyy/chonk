@@ -1551,6 +1551,15 @@ void Engine::Chunk(std::span<const RowGroup> groups, const std::int32_t* tokens,
     gpu::WideStep(a, T, st);
   };
 
+  // Decode rows of distinct sessions: GDP conv and recurrence in one launch each (bit-identical).
+  static const bool gdp_group_env = [] {
+    const char* e = std::getenv("NEMOCHONK_GDP_GROUPS");
+    return !e || std::atoi(e) != 0;
+  }();
+  bool gdp_grouped = gdp_group_env && !prompt && groups.size() > 1 && groups.size() <= gpu::kMaxGdpGroups;
+  for (std::size_t i = 0; gdp_grouped && i < groups.size(); ++i)
+    for (std::size_t j = 0; j < i; ++j)
+      if (groups[i].s == groups[j].s) gdp_grouped = false;
   step(nullptr, nullptr, nullptr, nullptr, 0);
   for (std::size_t bi = 0; bi < c.blocks.size(); ++bi) {
     const Block& b = c.blocks[bi];
@@ -1558,6 +1567,26 @@ void Engine::Chunk(std::span<const RowGroup> groups, const std::int32_t* tokens,
     if (b.mixer == Mixer::kGdp) {
       const int slot = b.gdp_slot;
       ops.gemv_pair(w.gdp.qkvz, x->P, P, gpu::Epi::kBf16, w.gdp.db, x->DB, w.gdp.db.n, gpu::Epi::kBf16, x->A, Dm);
+      if (gdp_grouped) {  // one launch each for all sessions' rows
+        gpu::GdpGroups gg;
+        gg.n = static_cast<int>(groups.size());
+        for (int i = 0; i < gg.n; ++i) {
+          const RowGroup& g = groups[i];
+          gg.r0[i] = g.r0;
+          gg.T[i] = g.T;
+          gg.state[i] = g.s->ssm[slot];
+          gg.conv[i] = g.s->conv[slot];
+          gg.hist[i] = verify ? g.ghist + static_cast<std::size_t>(slot) * g.ghist_ld * c.gdp_heads * c.gdp_v * c.gdp_k
+                              : nullptr;
+          gg.chist[i] = verify ? g.chist + static_cast<std::size_t>(slot) * (3 + kMaxVerify) * C : nullptr;
+        }
+        gpu::GdpConvGroups(x->P, P, C, w.gdp.conv, x->Y, gg, st);
+        gpu::GdpArgs ga{x->Y,          x->DB,        w.gdp.db.n, w.gdp.nexpA, w.gdp.dtb,
+                        nullptr,       x->O,         0,          c.gdp_heads, c.gdp_k,
+                        c.gdp_v,       c.gdp_updates, 1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
+        ga.prep = x->GPREP;
+        gpu::GdpRecurrenceGroups(ga, gg, st);
+      } else
       for (const RowGroup& g : groups) {  // per session: its conv and recurrent state
         const std::size_t r0 = static_cast<std::size_t>(g.r0);
         gpu::GdpConv(x->P + r0 * P, P, g.T, C, w.gdp.conv, g.s->conv[slot], x->Y + r0 * C, st,

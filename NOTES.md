@@ -872,3 +872,7 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   GPU already full), so T > 16 keeps the old kernel: idx_bench 226.0 / 157.2 / 38.2 ms, 0 selections differ.
 - 70K haystack decode (build/deep_ident.sh): tokens identical to probe_old, 56.8 tok/s (probe_old 54.7; not a
   clean A/B). 524K end-to-end not rerun yet (expected ~1 ms per round from ~18 DSA layers).
+- Decode score pass (IdxPassKernel kScores, NJ 1) PMC at 524K: waves wait on loads ~72% of wave cycles
+  (build/pmc_idx.sh). Tried a persistent grid (blocks loop over key tiles, NEMOCHONK_IDX_PERSIST blocks/CU):
+  2/4/8/16 per CU 1442/1067/505/438 us vs 400-414 one block per tile. Dropped (reverted): the many short blocks
+  are what keep bytes in flight. Short bench bursts vary (per call 0.50-0.72 ms between runs).

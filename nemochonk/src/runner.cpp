@@ -484,7 +484,7 @@ class Runner final : public ext::HipTextModelRunner {
       std::exception_ptr failed;
       try {
         if (ditems.size() == 1)
-          engine_->Draft(*ditems[0].s, ditems[0].t0, ditems[0].n, ditems[0].drafts, {}, ditems[0].probs);
+          engine_->Draft(*ditems[0].s, ditems[0].t0, ditems[0].n, ditems[0].drafts, {}, ditems[0].probs, MtpConf());
         else
           engine_->DraftBatch(ditems, MtpConf(), budget);
       } catch (...) {
@@ -684,7 +684,7 @@ class Runner final : public ext::HipTextModelRunner {
       sp.draft_n = n;
       return sp;
     } else if (greedy) {
-      engine_->Draft(ss, cand[0], n, cand.data() + 1, {}, probs.data());
+      engine_->Draft(ss, cand[0], n, cand.data() + 1, {}, probs.data(), MtpConf());
     } else {
       auto ds = work.WithoutConstraint();
       engine_->Draft(ss, cand[0], n, cand.data() + 1, [&](const float* l, int k) {

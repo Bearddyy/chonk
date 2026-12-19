@@ -841,3 +841,9 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   (was 53.4 / 72.8 / 96.3 / 118.9); api_test 5/5, cache_test 10/10.
 - Next: verify rows cost ~3.5 ms each at 8 seats (dense GEMV + experts), so more rows per step (32-row budget)
   only pays when drafts are likely; the single-session Draft could use the same early stop.
+- Pinned 34c25c9 for llama-swap: answer 51; 4 concurrent 300-token coding prompts 25.6-27.1 tok/s each, 98.1
+  aggregate incl. prefill (prompts differ from the 86.6 run: not a strict A/B).
+- Single-session Draft(..., stop_below): same early stop (one 4-byte read + sync per draft step after the first);
+  runner single and batched-of-one paths pass NEMOCHONK_MTP_CONF. Probe single path (DRAFT_ALL=1 = old), tokens
+  identical on all 5 prompts: regress 70.1 -> 70.9, p0 56.8 -> 57.8, p1 46.0 -> 47.6, p2 57.8 -> 58.4, p3 63.6 ->
+  64.6 tok/s. Server 1 / 8 seats 53.7 / 120.6 tok/s; api 5/5, cache 10/10. Script: build/single_ab.sh.

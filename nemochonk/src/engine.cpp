@@ -920,7 +920,7 @@ void Engine::MtpFrontierHidden(Session& s) {
 }
 
 void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
-                   const std::function<std::int32_t(const float*, int)>& pick, float* probs) {
+                   const std::function<std::int32_t(const float*, int)>& pick, float* probs, float stop_below) {
   if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
   if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
   if (n < 1 || n >= kMaxVerify || s.pos + n > s.capacity) throw std::invalid_argument("nemochonk: draft count");
@@ -934,7 +934,19 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
   Check(hipMemcpyAsync(x->TOKM, &t0, 4, hipMemcpyHostToDevice, st), "draft");
   std::vector<float> host;
   if (pick) host.resize(c.vocab);
+  const bool stop = stop_below > 0.0f && !pick;
+  float cum = 1.0f;
+  int made = n;
   for (int k = 0; k < n; ++k) {
+    if (stop && k) {  // the previous draft's probability decides whether this one is worth making
+      float p = 0.0f;
+      Check(hipMemcpyAsync(&p, x->PROBM + k - 1, 4, hipMemcpyDeviceToHost, st), "draft");
+      Check(hipStreamSynchronize(st), "draft");
+      if ((cum *= p) < stop_below) {
+        made = k;
+        break;
+      }
+    }
     const MtpW& t = m_->mtp;
     gpu::RmsNormRows(m_->emb, Dm, x->TOKM + k, 1, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
     gpu::RmsNormRows(k ? x->HM : x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
@@ -954,9 +966,13 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
       gpu::Argmax(x->LOGITS, c.vocab, x->TOKM + k + 1, st, nullptr, x->PROBM + k);
     }
   }
-  Check(hipMemcpyAsync(drafts, x->TOKM + 1, 4 * n, hipMemcpyDeviceToHost, st), "draft");
-  if (probs && !pick) Check(hipMemcpyAsync(probs, x->PROBM, 4 * n, hipMemcpyDeviceToHost, st), "draft");
+  Check(hipMemcpyAsync(drafts, x->TOKM + 1, 4 * made, hipMemcpyDeviceToHost, st), "draft");
+  if (probs && !pick) Check(hipMemcpyAsync(probs, x->PROBM, 4 * made, hipMemcpyDeviceToHost, st), "draft");
   Check(hipStreamSynchronize(st), "draft");
+  for (int k = made; k < n; ++k) {
+    drafts[k] = 0;
+    if (probs) probs[k] = 0.0f;
+  }
 }
 
 void Engine::DraftBatch(std::span<const DraftItem> items, float stop_below, int budget) {

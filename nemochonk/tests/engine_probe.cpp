@@ -365,12 +365,13 @@ int main(int argc, char** argv) {
           copy_start = mt.start;
         }
       }
-      if (c == 0) e.Draft(*s, t0, n, d, {}, pr);
-      const auto a1 = std::chrono::steady_clock::now();
       static const float conf = [] {
         const char* v = std::getenv("NEMOCHONK_MTP_CONF");
         return v ? std::strtof(v, nullptr) : nemochonk::kDefaultMtpConf;
       }();
+      static const bool draft_all = std::getenv("DRAFT_ALL") != nullptr;  // no early stop
+      if (c == 0) e.Draft(*s, t0, n, d, {}, pr, draft_all ? 0.0f : conf);
+      const auto a1 = std::chrono::steady_clock::now();
       const int m = c ? c : Engine::DraftsToVerify(pr, n, conf);
       for (int k = 0; k < m; ++k) cand[k + 1] = d[k];
       vl.resize(static_cast<std::size_t>(Engine::kMaxVerify) * e.Cfg().vocab);

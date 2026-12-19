@@ -185,8 +185,10 @@ class Engine {
   // empty, greedily on the device; else pick(logits of draft k: vocab floats on the host, k) chooses each.
   // Writes MTP rows s.pos .. s.pos + n - 1 (past the frontier); the session does not advance.
   // probs (greedy only): the draft head's probability of each draft (softmax over the draft vocabulary).
+  // stop_below > 0 (greedy): stop once the product of the draft probabilities is below it, as DraftBatch does.
   void Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
-             const std::function<std::int32_t(const float*, int)>& pick = {}, float* probs = nullptr);
+             const std::function<std::int32_t(const float*, int)>& pick = {}, float* probs = nullptr,
+             float stop_below = 0.0f);
   // Greedy Draft for several sessions (at most kMaxBatchRows): each draft step is one MTP pass over the sessions
   // that still need drafts, so each MTP weight is read once per step for all of them.
   struct DraftItem {

@@ -681,3 +681,46 @@ User asked to work the open single-stream speed-ups, biggest first. Findings (th
 - Prefill profile at 16.9K (probe, 1420 tok/s): expert GEMM 28.9%, Q8 GEMM 23.1%, FP8 GEMM 16.0%, GdpRows 5.7%,
   attention 5.4%, WideStep 3.7%, ActQuant 3.7%. A faster GEMM design (35-40 TFLOPS) would be worth ~15% prefill.
 - llama-swap checked with the e0c8e00 pin: answers, 64 tok/s; unloaded after.
+
+## Batched multi-seat decode (2026-12-19, measured)
+One verify pass serves every active seat: the seats' verify rows (next token + drafts) run as one pass, so each
+weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; needs `gufo serve --sessions N`).
+- Engine: `RowGroup` (session, rows r0..r0+T, pos0, its MTP hidden state, GDP/conv history slots) and
+  `Engine::VerifyBatch` (at most kMaxBatchRows = 16 rows in all; drafts are trimmed, longest first, to fit).
+  Chunk/MtpPass/PassOps run over groups: row-wise work (embed, residual steps, all GEMVs, router, experts, norms,
+  head) once over all rows; per session: GDP conv + recurrence (its state), KV/indexer key stores, indexer top-k and
+  attention. Commit(s, accepted) looks the session up among the pending groups (any order). Verify = VerifyBatch
+  of one. Batch scratch (on first batched use): 566 MB (GDP state history 16 rows x 32 slots, conv history, HP).
+- Kernels: Gemv dense up to 16 tokens (kGemvMaxTokens; 8 outside verify, as before); grouped expert GEMV
+  (GemvTiledExpertGroupKernel: ExpertPlan with tile 4, each expert read once for its slots) when several sessions
+  share a pass; HeadScreen up to 16 rows. Both bit-identical per row to the existing kernels (gemv_bench --batch).
+- Runner: DecodeStep split into Begin (next token, copies/drafts, rows, margin) and Finish (acceptance, commit);
+  DecodeBatch = Begin for all, one VerifyBatch, Finish for all. Head margin: NaN if any seat needs every row, else
+  the smallest. NEMOCHONK_BATCH (default 8; 1 off) sets the batched width. Drafts still run per seat.
+- Correctness: probe `--batch-texts a:b:...` (build/batch_probe.sh N) decodes N prompts alone and together:
+  identical tokens for 2, 4 and 8 prompts (greedy, MTP 3). Single-session probe tokens and speed unchanged vs
+  b580eb9 (68.8 tok/s primes). Server api_test 5/5, cache_test 10/10.
+- Server (build/batch_serve.sh: --sessions 8, 128K ctx, greedy, 256 tokens, ref/concurrency_bench.py), aggregate:
+  | seats | 1 | 2 | 4 | 8 |
+  |---|---|---|---|---|
+  | before (seats one after another) | 53.1 | 52.9 | 56.1 | - |
+  | batched | 52.8 | 67.3 | 83.3 | 91.5 |
+  Probe (short prompts, MTP 3): x4 79 tok/s (83.6 ms/step: draft 11.1, verify 68.9), x8 92 tok/s (126 ms/step:
+  draft 19.4, verify 100.9, 12.9 rows); x8 with MTP 1: 100 tok/s.
+- Kernel profile of an 8-seat step (build/batch_prof.sh, 11.5 rows): dense GEMV ~50 ms (incl. drafts), grouped
+  experts ~34 ms (at ~210 GB/s of distinct experts: bandwidth), attention ~8 ms, GDP ~3 ms.
+- Dense GEMV at 9-16 tokens costs ~2x one token (qkvz 544 vs 265 us at 16): not bandwidth but x traffic / ALU
+  (each wave re-reads 16 x-rows per weight pair). Tried and reverted: hoisting the weight decode (no change), more
+  rows per wave (spills, slower), v_dot2_f32_bf16 (509 us; changes single-stream numerics, not kept).
+- Next: batched drafts (one MTP pass per draft step for all seats: ~19 -> ~5 ms at 8 seats); dense multi-token
+  GEMV with x staged in LDS (or WMMA, not bit-identical to 1 token); then AdvanceBatch for no-MTP serving.
+- llama-swap entry still runs one session (1M context): batching only with --sessions N (memory: ~6 KB per context
+  token per seat, see "Multiple sessions").
+
+## Weight compression ideas (user questions, 2026-12-19; build/wstats/wstats.py, dct.py; measured, CPU)
+- Cross-layer reuse (same value at the same position in earlier layers, lags 1-4, exactly or within 0.5/1/2 quant
+  steps; whole 32-groups seen before): all at chance level (e.g. Q8 equal 0.55% vs chance 0.55%; FP4 7.1% vs
+  7.1%; within 1 step 18.4% vs shuffled 18.4%); H(L | L-d) within 0.004 bits of H(L). No reuse/mask scheme helps.
+- Lossless ceiling (order-0 entropy): Q8 7.68 of 8 bits, MXFP4 3.89 of 4: ~3-4%. Not worth a decoder.
+- JPEG-like transform coding: adjacent-weight correlation |r| < 0.003; 8x8 DCT energy compaction equals white
+  noise (49.3% vs 49.2% in the top 8 of 64). Video/hardware decoders: also output to DRAM (no bandwidth saved).

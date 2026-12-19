@@ -515,6 +515,72 @@ __global__ __launch_bounds__(256) void GemvTiledExpertKernel(GemvArgs a) {
   if (live) Store(a, static_cast<std::size_t>(slot) * a.ldo + row, acc);
 }
 
+// GemvTiledExpertKernel over work items (ExpertPlan, tile NT): the expert's weights are read once for the item's
+// slots. Each slot's sum runs in the same order as there, so results are the same bit for bit.
+template <int S, int U, int NT>
+__global__ __launch_bounds__(256) void GemvTiledExpertGroupKernel(GemvArgs a) {
+  if (static_cast<int>(blockIdx.y) >= *a.work_count) return;
+  const ExpertWork item = a.work[blockIdx.y];
+  constexpr int kChunks = 8 / S;
+  __shared__ float part[S > 1 ? 8 : 1][32 * NT];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, sub = wave % S, chunk = wave / S;
+  const int k = a.m.k, groups = k / 32, count = item.count;
+  int slot[NT];
+  const bf16* xr[NT];
+#pragma unroll
+  for (int j = 0; j < NT; ++j) {
+    slot[j] = a.order[item.first + min(j, count - 1)];
+    xr[j] = a.x + static_cast<std::size_t>(slot[j] / a.x_div) * a.ldx;
+  }
+  const int row = (blockIdx.x * kChunks + chunk) * 32 + lane;
+  const bool live = row < a.m.n;
+  const int r = live ? row : a.m.n - 1;
+  const std::size_t e = static_cast<std::size_t>(item.expert);
+  const std::size_t tile = static_cast<std::size_t>(r / 256), col = static_cast<std::size_t>(r % 256);
+  const uint4* wq = reinterpret_cast<const uint4*>(static_cast<const char*>(a.m.w) + e * a.m.w_stride) +
+                    tile * groups * 256 + col;
+  const std::uint8_t* sq = static_cast<const std::uint8_t*>(a.m.s) + e * a.m.s_stride + tile * groups * 256 + col;
+  float acc[NT];
+#pragma unroll
+  for (int j = 0; j < NT; ++j) acc[j] = 0.0f;
+  for (int g0 = sub; g0 < groups; g0 += S * U) {
+    Raw<Fmt::kFp4> raw[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int g = min(g0 + S * u, groups - 1);
+      raw[u].q[0] = wq[static_cast<std::size_t>(g) * 256];
+      raw[u].s = sq[static_cast<std::size_t>(g) * 256];
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int g = g0 + S * u;
+      if (g >= groups) break;
+#pragma unroll
+      for (int j = 0; j < NT; ++j) {
+        if (j < count) {
+          float xv[32];
+          LoadBf16x32(xr[j] + g * 32, xv);
+          acc[j] += RawDot<Fmt::kFp4>(raw[u], xv);
+        }
+      }
+    }
+  }
+  if constexpr (S > 1) {
+#pragma unroll
+    for (int j = 0; j < NT; ++j) part[wave][j * 32 + lane] = acc[j];
+    __syncthreads();
+    if (sub != 0) return;
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+      for (int i = 1; i < S; ++i) acc[j] += part[wave + i][j * 32 + lane];
+  }
+  if (!live) return;
+#pragma unroll
+  for (int j = 0; j < NT; ++j)
+    if (j < count) Store(a, static_cast<std::size_t>(slot[j]) * a.ldo + row, acc[j]);
+}
+
 template <Fmt F, int T, int R, int U, int S>
 __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
   GemvBody<F, T, R, U, S>(a, blockIdx.x);
@@ -591,7 +657,8 @@ void GemvFmt(const GemvArgs& a, hipStream_t stream) {
   if (a.m.experts || a.tokens <= 1) GemvRows<F, 1>(a, stream);
   else if (a.tokens <= 2) GemvRows<F, 2>(a, stream);
   else if (a.tokens <= 4) GemvRows<F, 4>(a, stream);
-  else GemvRows<F, 8>(a, stream);
+  else if (a.tokens <= 8) GemvRows<F, 8>(a, stream);
+  else GemvRows<F, 16>(a, stream);
 }
 
 // ---------------------------------------------------------------- prefill GEMM (WMMA)
@@ -1106,7 +1173,7 @@ void TileGemmFmt(const GemmArgs& a, hipStream_t stream) {
 // One block: count slots per expert, lay out work items, scatter slots into expert order.
 __global__ __launch_bounds__(1024) void ExpertPlanKernel(const std::int32_t* ids, int slots, int experts,
                                                          std::int32_t* order, ExpertWork* work,
-                                                         std::int32_t* work_count) {
+                                                         std::int32_t* work_count, int tile) {
   __shared__ int count[1024], cursor[1024];
   for (int e = threadIdx.x; e < experts; e += blockDim.x) count[e] = 0;
   __syncthreads();
@@ -1116,8 +1183,7 @@ __global__ __launch_bounds__(1024) void ExpertPlanKernel(const std::int32_t* ids
     int offset = 0, items = 0;
     for (int e = 0; e < experts; ++e) {
       cursor[e] = offset;
-      for (int f = 0; f < count[e]; f += kExpertTile)
-        work[items++] = ExpertWork{e, offset + f, min(kExpertTile, count[e] - f), 0};
+      for (int f = 0; f < count[e]; f += tile) work[items++] = ExpertWork{e, offset + f, min(tile, count[e] - f), 0};
       offset += count[e];
     }
     *work_count = items;
@@ -2520,7 +2586,7 @@ __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std:
 
 void Gemv(const GemvArgs& in, hipStream_t stream) {
   if (in.m.k % 32 != 0) throw std::invalid_argument("Gemv: k must be a multiple of 32");
-  if (!in.m.experts && in.tokens > 8) throw std::invalid_argument("Gemv: at most 8 tokens");
+  if (!in.m.experts && in.tokens > kGemvMaxTokens) throw std::invalid_argument("Gemv: too many tokens");
   if (in.row_ids && (in.m.experts || in.tokens != 1 || in.act_quant))
     throw std::invalid_argument("Gemv: row_ids need one dense token");
   static const bool use_ref = std::getenv("NEMOCHONK_GEMV_REF") != nullptr;  // A/B against the first version
@@ -2552,6 +2618,14 @@ void Gemv(const GemvArgs& in, hipStream_t stream) {
       const dim3 grid((a.m.n + 32 * chunks - 1) / (32 * chunks), a.slots);
       kern<<<grid, 256, 0, stream>>>(a);
     };
+    if (a.work) {  // grouped by expert
+      if (!a.order || !a.work_count || a.max_work < 1) throw std::invalid_argument("Gemv: work needs order");
+      const dim3 grid((a.m.n + 32 * 4 - 1) / (32 * 4), a.max_work);
+      if (S != 2) throw std::invalid_argument("Gemv: grouped experts use S = 2");
+      GemvTiledExpertGroupKernel<2, 4, kGemvExpertTile><<<grid, 256, 0, stream>>>(a);
+      LAUNCH_CHECK("Gemv grouped experts");
+      return;
+    }
     if (S >= 8) launch(GemvTiledExpertKernel<8, 2>, 1);
     else if (S >= 4) launch(GemvTiledExpertKernel<4, 4>, 2);
     else if (S >= 2) launch(GemvTiledExpertKernel<2, 4>, 4);
@@ -2634,9 +2708,9 @@ void Gemm(const GemmArgs& a, hipStream_t stream) {
 }
 
 void ExpertPlan(const std::int32_t* ids, int slots, int experts, std::int32_t* order, ExpertWork* work,
-                std::int32_t* work_count, hipStream_t stream) {
-  if (experts > 1024) throw std::invalid_argument("ExpertPlan: experts");
-  ExpertPlanKernel<<<1, 1024, 0, stream>>>(ids, slots, experts, order, work, work_count);
+                std::int32_t* work_count, hipStream_t stream, int tile) {
+  if (experts > 1024 || tile < 1) throw std::invalid_argument("ExpertPlan: experts");
+  ExpertPlanKernel<<<1, 1024, 0, stream>>>(ids, slots, experts, order, work, work_count, tile);
   LAUNCH_CHECK("ExpertPlan");
 }
 
@@ -3026,7 +3100,7 @@ void HeadRadius(const Mat& exact, const Mat& coarse, float* radius, hipStream_t 
 
 void HeadScreen(const HeadScreenArgs& a, hipStream_t stream) {
   if (a.exact.fmt != Fmt::kQ8 || a.coarse.fmt != Fmt::kFp4 || a.exact.n != a.coarse.n || a.rows < 1 ||
-      a.rows > 8 || a.exact.n < kHeadSeeds)
+      a.rows > kGemvMaxTokens || a.exact.n < kHeadSeeds)
     throw std::invalid_argument("HeadScreen: shapes or formats");
   GemvArgs g;
   g.m = a.coarse;

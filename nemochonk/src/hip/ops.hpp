@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,18 +38,31 @@ enum class Epi : std::uint8_t {
   kRelu2Expert, // c = bf16(16 tanh(bf16(acc)/16)); out = bf16(relu(c)^2)
 };
 
+struct ExpertWork {
+  std::int32_t expert, first, count, pad;
+};
+// Dense rows per Gemv call, and slots per work item of the grouped expert GEMV.
+inline constexpr int kGemvMaxTokens = 16;
+inline constexpr int kGemvExpertTile = 4;
+
 struct GemvArgs {
   Mat m;
   const bf16* x = nullptr;   // activations [rows][ldx]
   int ldx = 0;
   void* out = nullptr;       // [rows][ldo] of bf16 or f32
   int ldo = 0;
-  int tokens = 1;            // dense: rows of x/out processed together (1..8)
+  int tokens = 1;            // dense: rows of x/out processed together (1..kGemvMaxTokens)
   // Expert mode (m.experts > 0): `slots` independent rows; slot i uses expert ids[i], x row i / x_div,
   // out row i.
   const std::int32_t* ids = nullptr;
   int slots = 0;
   int x_div = 1;
+  // Optional, tiled MXFP4 experts: the slots grouped by expert (ExpertPlan with tile kGemvExpertTile), so each
+  // expert's weights are read once for all its slots (batched decode). Same result per slot as without.
+  const std::int32_t* order = nullptr;
+  const ExpertWork* work = nullptr;
+  const std::int32_t* work_count = nullptr;  // device
+  int max_work = 0;
   const std::int32_t* row_ids = nullptr;  // dense, one token: output row i is weight row row_ids[i] (device)
   bool act_quant = false;    // fake-quantise x to MXFP8 per 32 (Mistral's dynamic activation quant)
   bf16* xq = nullptr;        // act_quant scratch: [rows of x used][k]
@@ -64,10 +78,7 @@ void GemvReference(const GemvArgs& a, hipStream_t stream);  // first version, fo
 // power-of-two scale; Q8_0 as int8, its f16 scale applied per 32-group in f32). x must already be quantised when
 // the projection quantises activations (ActQuant).
 //
-// Experts: slots sorted by expert (ExpertPlan); work item i = {expert, first index into order, count <= 32}.
-struct ExpertWork {
-  std::int32_t expert, first, count, pad;
-};
+// Experts: slots sorted by expert (ExpertPlan); work item i = {expert, first index into order, count <= tile}.
 struct GemmArgs {
   Mat m;
   const bf16* x = nullptr;  // [rows][ldx]
@@ -88,10 +99,13 @@ void GemmReference(const GemmArgs& a, hipStream_t stream);  // first version (pe
 // Slots per expert work item.
 inline constexpr int kExpertTile = 64;
 // Upper bound on work items for `slots` slots over `experts` experts.
-inline int MaxExpertWork(int slots, int experts) { return slots / kExpertTile + experts + 1; }
-// Sorts slots (ids [slots], values < experts <= 1024) by expert into order and builds the work list.
+inline int MaxExpertWork(int slots, int experts, int tile = kExpertTile) {
+  return slots / tile + std::min(slots, experts) + 1;
+}
+// Sorts slots (ids [slots], values < experts <= 1024) by expert into order and builds the work list (items of at
+// most `tile` slots).
 void ExpertPlan(const std::int32_t* ids, int slots, int experts, std::int32_t* order, ExpertWork* work,
-                std::int32_t* work_count, hipStream_t stream);
+                std::int32_t* work_count, hipStream_t stream, int tile = kExpertTile);
 // out[t] = Mistral's dynamic MXFP8 fake-quant of x[t][0..k) per 32 (k % 32 == 0); out may equal x when ldo == ldx.
 void ActQuant(const bf16* x, int ldx, int T, int k, bf16* out, int ldo, hipStream_t stream);
 

@@ -233,11 +233,15 @@ class Runner final : public ext::HipTextModelRunner {
                              .final_token_advance_required = true,
                              .incremental_text_is_exact = true,
                              .multi_token_decode = drafts_ > 0,
+                             .batched_multi_token_decode = drafts_ > 0 && batch_ > 1,
+                             .batched_multi_token_decode_max_width = drafts_ > 0 && batch_ > 1 ? batch_ : 0,
                              .prefix_reuse = true,
                              .partial_prefill_retention = true},
             .sampling_defaults = SamplingDefaults(),
             .scheduling = gufo::sched::TextSchedulingProfile{
-                .pass_tokens = ContinuationAdapter::kPrefillPass, .max_layer_groups = 1, .max_yield_decode_width = 1}};
+                .pass_tokens = ContinuationAdapter::kPrefillPass,
+                .max_layer_groups = 1,
+                .max_yield_decode_width = drafts_ > 0 && batch_ > 1 ? batch_ : 1}};
   }
   ext::TextRunnerResourceClaim ResourceClaim() const override {
     return {.resident_weights_bytes = 0,
@@ -255,7 +259,11 @@ class Runner final : public ext::HipTextModelRunner {
   std::string ToolDialectId() const override { return std::string(kToolDialectId); }
   ReasoningTags ReasoningBudgetTags() const override { return {"[THINK]", "[/THINK]", {"[/THINK]"}}; }
   std::vector<ext::TextExecutionPlan> SupportedPlans() const override {
-    return {{ext::TextExecutionPlanKind::kSerial, 1}};
+    // Batched decode (MTP steps): one verify pass for up to batch_ sessions (DecodeBatch).
+    std::vector<ext::TextExecutionPlan> plans{{ext::TextExecutionPlanKind::kSerial, 1}};
+    if (drafts_ > 0)
+      for (std::size_t w = 2; w <= batch_; ++w) plans.push_back({ext::TextExecutionPlanKind::kBatched, w});
+    return plans;
   }
   std::uint32_t VocabularySize() const override { return static_cast<std::uint32_t>(engine_->Cfg().vocab); }
 
@@ -422,29 +430,141 @@ class Runner final : public ext::HipTextModelRunner {
   // this works on a copy of the sampler and publishes only its draw state.
   ext::TextDecodeStep DecodeStep(ext::TextRunnerState& state, std::size_t max_tokens,
                                  sampling::SamplerState& sampler) const override {
+    Spec sp = Begin(state, max_tokens, sampler);
+    if (sp.done) return std::move(sp.step);
+    Session& ss = *sp.s->session;
+    sp.p_v0 = StepProf::Clock::now();
+    engine_->Verify(ss, std::span<const std::int32_t>(sp.cand.data(), sp.m + 1), sp.s->verify_logits.data(),
+                    sp.margin);
+    sp.p_v1 = StepProf::Clock::now();
+    return Finish(sp, sp.margin);
+  }
+  // Several requests' steps with one verify pass over all their rows (Engine::VerifyBatch): drafts are made per
+  // request first, then the rows (at most Engine::kMaxBatchRows in all; drafts are trimmed to fit) run together.
+  std::vector<ext::TextDecodeStep> DecodeBatch(std::span<const ext::TextRunnerDecode> decodes) const override {
+    std::vector<ext::TextDecodeStep> steps(decodes.size());
+    std::vector<std::optional<Spec>> specs(decodes.size());
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      try {
+        if (decodes[i].max_tokens == 0) continue;
+        specs[i].emplace(Begin(decodes[i].state.get(), decodes[i].max_tokens, decodes[i].sampler.get()));
+        if (specs[i]->done) {
+          steps[i] = std::move(specs[i]->step);
+          specs[i].reset();
+        }
+      } catch (...) {
+        steps[i].failure = std::current_exception();
+        specs[i].reset();
+      }
+    }
+    std::vector<std::size_t> live;
+    for (std::size_t i = 0; i < decodes.size(); ++i)
+      if (specs[i]) live.push_back(i);
+    if (!live.empty()) {
+      // Row budget: trim the longest draft runs first (fewer verified drafts is always valid).
+      int rows = 0;
+      for (const auto i : live) rows += specs[i]->m + 1;
+      while (live.size() > 1 && rows > Engine::kMaxBatchRows) {
+        Spec* longest = nullptr;
+        for (const auto i : live)
+          if (!longest || specs[i]->m > longest->m) longest = &*specs[i];
+        if (longest->m == 0) break;
+        --longest->m;
+        --rows;
+      }
+      double margin = std::numeric_limits<double>::infinity();
+      for (const auto i : live) {
+        const double m = specs[i]->margin;
+        margin = std::isnan(m) || std::isnan(margin) ? std::numeric_limits<double>::quiet_NaN() : std::min(margin, m);
+      }
+      std::vector<Engine::VerifyItem> items;
+      for (const auto i : live) {
+        Spec& sp = *specs[i];
+        items.push_back({sp.s->session, std::span<const std::int32_t>(sp.cand.data(), sp.m + 1),
+                         sp.s->verify_logits.data()});
+      }
+      const auto p_v0 = StepProf::Clock::now();
+      std::exception_ptr failed;
+      try {
+        if (live.size() == 1) engine_->Verify(*items[0].s, items[0].tokens, items[0].logits, margin);
+        else engine_->VerifyBatch(items, margin);
+      } catch (...) {
+        failed = std::current_exception();
+      }
+      const auto p_v1 = StepProf::Clock::now();
+      for (const auto i : live) {
+        Spec& sp = *specs[i];
+        if (failed) {
+          steps[i] = {};
+          steps[i].failure = failed;
+          sp.s->Invalidate();
+          continue;
+        }
+        sp.p_v0 = p_v0, sp.p_v1 = p_v1;
+        try {
+          steps[i] = Finish(sp, margin);
+        } catch (...) {
+          steps[i] = {};
+          steps[i].failure = std::current_exception();
+        }
+      }
+    }
+    for (auto& st : steps)
+      st.execution_plan = {.kind = ext::TextExecutionPlanKind::kBatched, .physical_width = decodes.size()};
+    return steps;
+  }
+  // One request's speculative step between Begin and Finish.
+  struct Spec {
+    State* s = nullptr;
+    ext::TextRunnerState* state = nullptr;
+    sampling::SamplerState* sampler = nullptr;
+    std::optional<sampling::SamplerState> work;
+    ext::TextDecodeStep step;
+    bool done = false;  // complete without a verify
+    std::array<std::int32_t, Engine::kMaxVerify> cand{};
+    int m = 0, copies = 0;  // drafts to verify (rows m + 1); copied proposals
+    std::size_t copy_start = 0;
+    bool track = false, greedy = false;
+    std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
+    std::array<float, Engine::kMaxVerify> probs{};
+    double margin = std::numeric_limits<double>::quiet_NaN();
+    StepProf::Clock::time_point p_enter, p_d0, p_v0, p_v1;
+  };
+  // The step up to its verify: the next token, then the drafts (or copies) and the rows to verify. done: the step
+  // is complete without a verify (a stop, a plain step, or no room for drafts).
+  Spec Begin(ext::TextRunnerState& state, std::size_t max_tokens, sampling::SamplerState& sampler) const {
+    Spec sp;
     auto& s = Get(state);
+    sp.s = &s;
+    sp.state = &state;
+    sp.sampler = &sampler;
     Session& ss = *s.session;
     auto& prof = Prof();
-    const auto p_enter = StepProf::Clock::now();
+    sp.p_enter = StepProf::Clock::now();
     if (prof.on && prof.last != StepProf::Clock::time_point{}) {
-      const double gap = StepProf::Ms(prof.last, p_enter);
+      const double gap = StepProf::Ms(prof.last, sp.p_enter);
       if (gap >= 3) std::fprintf(stderr, "[step_prof] gap %.1f ms before step at pos %d\n", gap, ss.pos);
       if (gap < 1000) prof.outside += gap;
     }
     const int room = ss.capacity - ss.pos;
     // Speculation runs inside tool calls too (their arguments, e.g. written files, are much of an agent's output):
     // verify rows get SelectNext's call framing (kEndCall / kNextCall carry EOS / [TOOL_CALLS]).
-    if (drafts_ == 0 || max_tokens < 2 || s.ended || room < 2)
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    if (drafts_ == 0 || max_tokens < 2 || s.ended || room < 2) {
+      sp.step = TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      sp.done = true;
+      return sp;
+    }
     const std::size_t vocab = static_cast<std::size_t>(engine_->Cfg().vocab);
-    sampling::SamplerState work = sampler;
-    ext::TextDecodeStep step;
+    sp.work.emplace(sampler);
+    sampling::SamplerState& work = *sp.work;
+    ext::TextDecodeStep& step = sp.step;
     auto first = SelectNext(state, work);
     step.stop = first.stop;
     if (first.stop) {
       step.terminal_logprobs = std::move(first.logprobs);
       sampler.CopyDrawStateFrom(work);
-      return step;
+      sp.done = true;
+      return sp;
     }
     const auto t0 = first.token;
     step.selections.push_back(std::move(first));
@@ -452,22 +572,22 @@ class Runner final : public ext::HipTextModelRunner {
     if (s.ended || n < 1) {
       sampler.CopyDrawStateFrom(work);
       Advance(state, t0);
-      return step;
+      sp.done = true;
+      return sp;
     }
     work.Accept(t0);
-    const bool greedy = !work.config().uses_random_sampling() || work.ForcedToken().has_value();
-    std::array<std::int32_t, Engine::kMaxVerify> cand{};
+    const bool greedy = sp.greedy = !work.config().uses_random_sampling() || work.ForcedToken().has_value();
+    auto& cand = sp.cand;
     cand[0] = static_cast<std::int32_t>(t0 == kNextCall ? ctl_.tool_calls : t0);  // the token the model runs
     // Copy drafts: when the last tokens repeat an earlier stretch of the context (PromptLookup's rules: 12
     // matching tokens, 24 for sampled requests, which copy only from their prompt; 5 where an accepted copy left
     // off), the tokens that followed it are proposed instead of the MTP head's.
     s.SyncHistory();
-    const bool track = s.history_ok && s.history.size() == static_cast<std::size_t>(ss.pos);
+    sp.track = s.history_ok && s.history.size() == static_cast<std::size_t>(ss.pos);
     s.history_ok = false;  // until the step's tokens are committed
-    if (track) s.history.push_back(cand[0]);
+    if (sp.track) s.history.push_back(cand[0]);
     int copies = 0;
-    std::size_t copy_start = 0;
-    if (track && lookup_ && s.lookup.Step(static_cast<std::size_t>(ss.pos))) {
+    if (sp.track && lookup_ && s.lookup.Step(static_cast<std::size_t>(ss.pos))) {
       using Lookup = gufo::speculative::PromptLookup<std::int32_t>;
       s.lookup.Extend(s.history, !greedy);
       if (s.copy_skip > 0) {
@@ -482,12 +602,13 @@ class Runner final : public ext::HipTextModelRunner {
           cand[copies + 1] = s.history[m.start + copies];
           ++copies;
         }
-        copy_start = m.start;
+        sp.copy_start = m.start;
       }
     }
-    std::array<sampling::SamplingDistribution, Engine::kMaxVerify - 1> q;
-    std::array<float, Engine::kMaxVerify> probs{};
-    const auto p_d0 = StepProf::Clock::now();
+    sp.copies = copies;
+    auto& q = sp.q;
+    auto& probs = sp.probs;
+    sp.p_d0 = StepProf::Clock::now();
     if (copies) {
       // a copied proposal is a point mass: accepted with the target's probability of it
     } else if (greedy) {
@@ -510,12 +631,23 @@ class Runner final : public ext::HipTextModelRunner {
     int m = copies ? copies : Engine::DraftsToVerify(probs.data(), n, conf);
     for (int k = 0; k < m; ++k)  // the framing stand-ins are never proposed (the target's selection decides them)
       if (cand[k + 1] == kEndCall || cand[k + 1] == kNextCall) m = k;
-    const int T = m + 1;
+    sp.m = m;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
-    const double margin = HeadMargin(work);
-    const auto p_v0 = StepProf::Clock::now();
-    engine_->Verify(ss, std::span<const std::int32_t>(cand.data(), T), s.verify_logits.data(), margin);
-    const auto p_v1 = StepProf::Clock::now();
+    sp.margin = HeadMargin(work);
+    return sp;
+  }
+  // The step after its verify (with head margin `margin`, at most as large as sp.margin): acceptance and commit.
+  ext::TextDecodeStep Finish(Spec& sp, double margin) const {
+    State& s = *sp.s;
+    Session& ss = *s.session;
+    auto& prof = Prof();
+    sampling::SamplerState& work = *sp.work;
+    ext::TextDecodeStep& step = sp.step;
+    const auto& cand = sp.cand;
+    const auto& q = sp.q;
+    const int m = sp.m, copies = sp.copies;
+    const bool greedy = sp.greedy;
+    const std::size_t vocab = static_cast<std::size_t>(engine_->Cfg().vocab);
     constexpr float kMasked = -std::numeric_limits<float>::infinity();
     int accepted = 0;
     const bool in_call = s.in_call;  // constant in the loop: a call opening ends the step
@@ -560,7 +692,7 @@ class Runner final : public ext::HipTextModelRunner {
           break;
         }
       }
-      if (state.stop_at_eos() && d == ctl_.eos) {
+      if (sp.state->stop_at_eos() && d == ctl_.eos) {
         step.stop = true;
         step.terminal_logprobs = sampling::CollectLogprobs(vr, d, work.config().logprobs);
         break;
@@ -587,12 +719,12 @@ class Runner final : public ext::HipTextModelRunner {
     std::copy_n(s.verify_logits.data() + accepted * vocab, vocab, s.logits.data());
     s.logits_ready = true;
     s.logits_margin = margin;
-    if (track) {
+    if (sp.track) {
       for (int k = 0; k < accepted; ++k) s.history.push_back(cand[k + 1]);
       s.history_ok = true;
     }
     if (copies) {
-      s.lookup.Observe(copy_start, static_cast<std::size_t>(copies), static_cast<std::size_t>(accepted));
+      s.lookup.Observe(sp.copy_start, static_cast<std::size_t>(copies), static_cast<std::size_t>(accepted));
       if (2 * accepted < copies) {  // back off: 4 steps, doubling to 64
         s.copy_penalty = std::clamp(s.copy_penalty ? 2 * s.copy_penalty : 4, 4, 64);
         s.copy_skip = s.copy_penalty;
@@ -603,20 +735,20 @@ class Runner final : public ext::HipTextModelRunner {
       step.lookup_tokens = static_cast<std::size_t>(copies);
       step.lookup_accepted_tokens = static_cast<std::size_t>(accepted);
     }
-    sampler.CopyDrawStateFrom(work);
+    sp.sampler->CopyDrawStateFrom(work);
     step.draft_rounds = 1;
     step.draft_tokens = static_cast<std::size_t>(m);
     step.draft_accepted_tokens = static_cast<std::size_t>(accepted);
     if (prof.on) {
       prof.last = StepProf::Clock::now();
-      prof.draft += StepProf::Ms(p_d0, p_v0);
-      prof.verify += StepProf::Ms(p_v0, p_v1);
+      prof.draft += StepProf::Ms(sp.p_d0, sp.p_v0);
+      prof.verify += StepProf::Ms(sp.p_v0, sp.p_v1);
       prof.commit += StepProf::Ms(p_c0, p_c1);
-      prof.inside += StepProf::Ms(p_enter, prof.last);
+      prof.inside += StepProf::Ms(sp.p_enter, prof.last);
       prof.tokens += accepted + 1;
       prof.Report(ss.pos);
     }
-    return step;
+    return std::move(step);
   }
   std::size_t CheckpointPosition(const ext::TextRunnerState& state) const override {
     return static_cast<std::size_t>(Get(state).session->pos);
@@ -748,6 +880,11 @@ class Runner final : public ext::HipTextModelRunner {
   bool screen_ = [] {  // exact LM-head screening in verify; NEMOCHONK_SCREEN=0 turns it off
     const char* v = std::getenv("NEMOCHONK_SCREEN");
     return !(v && *v == '0');
+  }();
+  // Sessions per batched verify (DecodeBatch); NEMOCHONK_BATCH sets it (1 turns batching off).
+  std::size_t batch_ = [] {
+    const char* v = std::getenv("NEMOCHONK_BATCH");
+    return static_cast<std::size_t>(std::clamp(v ? std::atoi(v) : 8, 1, Engine::kMaxBatchRows));
   }();
   bool lookup_ = [] {  // copy drafts (prompt lookup); NEMOCHONK_LOOKUP=0 turns them off
     const char* v = std::getenv("NEMOCHONK_LOOKUP");

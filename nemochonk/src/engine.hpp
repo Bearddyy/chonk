@@ -97,6 +97,16 @@ struct BlockDump {
   std::vector<std::int32_t> moe_ids;     // [T][topk]
 };
 
+// Rows [r0, r0 + T) of an engine pass that belong to session s at positions pos0.. (batched verify; internal).
+struct RowGroup {
+  Session* s = nullptr;
+  int r0 = 0, T = 0, pos0 = 0;
+  gpu::bf16* hp = nullptr;   // the MTP input hidden state before the first row [dim]
+  float* ghist = nullptr;    // verify: GDP state history, per GDP slot ghist_ld rows of [H][V][K]
+  int ghist_ld = 0;
+  gpu::bf16* chist = nullptr;  // verify: conv history, per GDP slot [3 + kMaxVerify][C]
+};
+
 class Engine {
  public:
   Engine(const std::string& model_dir, const LoadOptions& opt);
@@ -153,6 +163,18 @@ class Engine {
   // neither the argmax (margin 0) nor within margin of it (min-p: temperature * ln(min_p)); NaN: every row.
   void Verify(Session& s, std::span<const std::int32_t> tokens, float* logits,
               double head_margin = std::numeric_limits<double>::quiet_NaN());
+  // Verify for several sessions in one pass: their rows run together (kMaxBatchRows in all), so each weight is
+  // read once for all of them. Each session's logits are the same as from Verify alone. Every session then needs
+  // its Commit (any order) before anything else runs. head_margin applies to every row (the smallest margin any
+  // session needs; NaN if one needs every row).
+  static constexpr int kMaxBatchRows = 16;
+  struct VerifyItem {
+    Session* s = nullptr;
+    std::span<const std::int32_t> tokens;
+    float* logits = nullptr;  // [tokens][vocab], host
+  };
+  void VerifyBatch(std::span<const VerifyItem> items,
+                   double head_margin = std::numeric_limits<double>::quiet_NaN());
   [[nodiscard]] bool CanScreenHead() const;
   // Rows rescored exactly in the last screened verify, summed over its rows (diagnostic).
   [[nodiscard]] std::uint32_t LastScreenKept() const;
@@ -163,11 +185,12 @@ class Engine {
 
  private:
   // logit_rows: 0, 1 (the last row) or T (every row). verify keeps per-token GDP state for Commit.
-  void Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify, bool prompt,
+  // The groups' rows run as one pass (groups in row order; their sessions advance by their rows).
+  void Chunk(std::span<const RowGroup> groups, const std::int32_t* tokens, int logit_rows, bool verify, bool prompt,
              const std::function<void(const BlockDump&)>& dump);
-  // The MTP layer over T rows at pos0 whose input rows the caller has put in scratch. full: through the head
-  // (logits of the last row, its hidden state); else only the rows' keys.
-  void MtpPass(Session& s, int pos0, int T, bool full, bool prompt);
+  // The MTP layer over the groups' rows (T in all), whose input rows the caller has put in scratch. full (one
+  // group of one row): through the head (logits of the row, its hidden state); else only the rows' keys.
+  void MtpPass(std::span<const RowGroup> groups, int T, bool full, bool prompt);
   void NoteDraftTokens(Session& s, const std::int32_t* tokens, int T);
   void MtpFrontierHidden(Session& s);
   void ApplyImages(Session& s, int pos0, int T);
@@ -175,7 +198,7 @@ class Engine {
   bool mtp_ = false;
   bool vision_ = false;
   std::span<const ImageRun> images_;  // during Forward
-  int verify_pos_ = -1, verify_rows_ = 0;
+  std::vector<RowGroup> pending_;  // verified groups awaiting Commit
   double head_margin_ = std::numeric_limits<double>::quiet_NaN();  // for Chunk's logit rows (Verify)
   std::string identity_;
   std::unique_ptr<Model> m_;

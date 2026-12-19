@@ -292,6 +292,160 @@ int main(int argc, char** argv) {
                 "unsorted %ld\n", T, pos0, ms / 10, mism, near, unsorted);
     return 0;
   }
+  if (argc > 1 && !std::strcmp(argv[1], "--batch")) {
+    // Batched decode: R token rows. Tiled MXFP4 experts, top-10 of 512 uniform: per-slot Gemv vs grouped by expert
+    // (exact compare, times). Dense Q8 qkvz: R rows in Gemv calls of 16 vs of 8.
+    const int R = argc > 2 ? std::atoi(argv[2]) : 16;
+    constexpr int kTop = 10, kE = 512;
+    std::mt19937 rng(5);
+    std::uniform_int_distribution<int> byte(0, 255);
+    auto timeit = [&](auto&& f) {
+      hipEvent_t ea, eb;
+      Check(hipEventCreate(&ea), "event");
+      Check(hipEventCreate(&eb), "event");
+      f();
+      Check(hipEventRecord(ea, st), "record");
+      const int it = std::max(5, iters / 5);
+      for (int i = 0; i < it; ++i) f();
+      Check(hipEventRecord(eb, st), "record");
+      Check(hipEventSynchronize(eb), "sync");
+      float ms = 0;
+      Check(hipEventElapsedTime(&ms, ea, eb), "elapsed");
+      return 1000.0 * ms / it;
+    };
+    const int slots = R * kTop;
+    std::vector<std::int32_t> ids(slots);
+    for (int t = 0; t < R; ++t) {
+      std::vector<int> perm(kE);
+      for (int e = 0; e < kE; ++e) perm[e] = e;
+      std::shuffle(perm.begin(), perm.end(), rng);
+      for (int j = 0; j < kTop; ++j) ids[t * kTop + j] = perm[j];
+    }
+    std::vector<char> used(kE, 0);
+    for (auto e : ids) used[e] = 1;
+    int distinct = 0;
+    for (auto u : used) distinct += u;
+    std::int32_t *dids, *dorder, *dnw;
+    gpu::ExpertWork* dwork;
+    const int mw = gpu::MaxExpertWork(slots, kE, gpu::kGemvExpertTile);
+    Check(hipMalloc(&dids, 4ul * slots), "malloc");
+    Check(hipMalloc(&dorder, 4ul * slots), "malloc");
+    Check(hipMalloc(&dnw, 4), "malloc");
+    Check(hipMalloc(&dwork, sizeof(gpu::ExpertWork) * mw), "malloc");
+    Check(hipMemcpy(dids, ids.data(), 4ul * slots, hipMemcpyHostToDevice), "copy");
+    gpu::ExpertPlan(dids, slots, kE, dorder, dwork, dnw, st, gpu::kGemvExpertTile);
+    std::printf("R=%d slots=%d distinct experts=%d\n", R, slots, distinct);
+    for (int which = 0; which < 2; ++which) {
+      const int n = which ? 768 : 4096, k = which ? 4096 : 768;
+      const std::size_t wbytes = static_cast<std::size_t>(n) * k / 2, sbytes = static_cast<std::size_t>(n) * k / 32;
+      std::vector<std::uint8_t> hw(wbytes * kE), hs(sbytes * kE);
+      for (auto& b : hw) b = static_cast<std::uint8_t>(byte(rng));
+      for (auto& b : hs) b = static_cast<std::uint8_t>(118 + byte(rng) % 16);
+      void *dw, *ds;
+      Check(hipMalloc(&dw, hw.size()), "malloc");
+      Check(hipMalloc(&ds, hs.size()), "malloc");
+      Check(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice), "copy");
+      Check(hipMemcpy(ds, hs.data(), hs.size(), hipMemcpyHostToDevice), "copy");
+      const int xrows = which ? slots : R;
+      std::vector<std::uint16_t> hx(static_cast<std::size_t>(xrows) * k);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (auto& v : hx) v = Bf16(nd(rng));
+      bf16* dx;
+      float *o1, *o2;
+      Check(hipMalloc(&dx, hx.size() * 2), "malloc");
+      Check(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice), "copy");
+      Check(hipMalloc(&o1, 4ul * slots * n), "malloc");
+      Check(hipMalloc(&o2, 4ul * slots * n), "malloc");
+      gpu::GemvArgs g;
+      g.m.fmt = Fmt::kFp4;
+      g.m.n = n;
+      g.m.k = k;
+      g.m.w = dw;
+      g.m.s = ds;
+      g.m.experts = kE;
+      g.m.tile = 256;
+      g.m.w_stride = wbytes;
+      g.m.s_stride = sbytes;
+      g.x = dx;
+      g.ldx = k;
+      g.ldo = n;
+      g.ids = dids;
+      g.slots = slots;
+      g.x_div = which ? 1 : kTop;
+      g.epi = gpu::Epi::kF32;
+      gpu::GemvArgs gg = g;
+      gg.order = dorder, gg.work = dwork, gg.work_count = dnw, gg.max_work = mw;
+      g.out = o1;
+      gg.out = o2;
+      gpu::Gemv(g, st);
+      gpu::Gemv(gg, st);
+      Check(hipStreamSynchronize(st), "sync");
+      std::vector<float> a(static_cast<std::size_t>(slots) * n), b(a.size());
+      Check(hipMemcpy(a.data(), o1, a.size() * 4, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(b.data(), o2, b.size() * 4, hipMemcpyDeviceToHost), "copy");
+      const bool same = !std::memcmp(a.data(), b.data(), a.size() * 4);
+      const double t1 = timeit([&] { gpu::Gemv(g, st); }), t2 = timeit([&] { gpu::Gemv(gg, st); });
+      const double bytes = static_cast<double>(wbytes + sbytes) * distinct;
+      std::printf("expert %s: %s  per-slot %8.1f us  grouped %8.1f us  (%.0f GB/s of distinct experts)\n",
+                  which ? "e2" : "e1", same ? "identical" : "DIFFER", t1, t2, bytes / t2 / 1e3);
+      for (void* p : {dw, ds, static_cast<void*>(dx), static_cast<void*>(o1), static_cast<void*>(o2)}) hipFree(p);
+    }
+    {
+      const int n = 18432, k = 3072;
+      std::vector<std::uint8_t> hw(static_cast<std::size_t>(n) * k), hs(static_cast<std::size_t>(n) * (k / 32) * 2);
+      for (auto& b : hw) b = static_cast<std::uint8_t>(byte(rng));
+      for (std::size_t i = 0; i < hs.size(); i += 2) hs[i] = 0, hs[i + 1] = 0x20;
+      void *dw, *ds;
+      Check(hipMalloc(&dw, hw.size()), "malloc");
+      Check(hipMalloc(&ds, hs.size()), "malloc");
+      Check(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice), "copy");
+      Check(hipMemcpy(ds, hs.data(), hs.size(), hipMemcpyHostToDevice), "copy");
+      std::vector<std::uint16_t> hx(static_cast<std::size_t>(R) * k);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (auto& v : hx) v = Bf16(nd(rng));
+      bf16* dx;
+      float *o1, *o2;
+      Check(hipMalloc(&dx, hx.size() * 2), "malloc");
+      Check(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice), "copy");
+      Check(hipMalloc(&o1, 4ul * R * n), "malloc");
+      Check(hipMalloc(&o2, 4ul * R * n), "malloc");
+      gpu::GemvArgs g;
+      g.m.fmt = Fmt::kQ8;
+      g.m.n = n;
+      g.m.k = k;
+      g.m.w = dw;
+      g.m.s = ds;
+      g.ldx = k;
+      g.ldo = n;
+      g.epi = gpu::Epi::kF32;
+      if (const char* tu = std::getenv("BATCH_TUNE")) {
+        int r = 0, u = 0, ss = 0;
+        std::sscanf(tu, "%d,%d,%d", &r, &u, &ss);
+        gpu::GemvTune(r, u, ss);
+      }
+      auto run = [&](int chunk, float* out) {
+        for (int r = 0; r < R; r += chunk) {
+          gpu::GemvArgs c = g;
+          c.x = dx + static_cast<std::size_t>(r) * k;
+          c.out = out + static_cast<std::size_t>(r) * n;
+          c.tokens = std::min(chunk, R - r);
+          gpu::Gemv(c, st);
+        }
+      };
+      run(1, o1);
+      run(16, o2);
+      Check(hipStreamSynchronize(st), "sync");
+      std::vector<float> a(static_cast<std::size_t>(R) * n), b(a.size());
+      Check(hipMemcpy(a.data(), o1, a.size() * 4, hipMemcpyDeviceToHost), "copy");
+      Check(hipMemcpy(b.data(), o2, b.size() * 4, hipMemcpyDeviceToHost), "copy");
+      const bool same = !std::memcmp(a.data(), b.data(), a.size() * 4);
+      std::printf("dense qkvz q8: 16-row %s 1-row;", same ? "identical to" : "DIFFERS from");
+      for (int chunk : {1, 4, 8, 16}) std::printf("  by %d %8.1f us", chunk, timeit([&] { run(chunk, o2); }));
+      std::printf("\n");
+      for (void* p : {dw, ds, static_cast<void*>(dx), static_cast<void*>(o1), static_cast<void*>(o2)}) hipFree(p);
+    }
+    return 0;
+  }
   if (argc > 1 && !std::strcmp(argv[1], "--gemm")) {
     // Prefill GEMM: Gemm (tile kernel) vs GemmReference. --gemm [T] [skew] ; skew 0 = uniform routing.
     const int T = argc > 2 ? std::atoi(argv[2]) : 1024;

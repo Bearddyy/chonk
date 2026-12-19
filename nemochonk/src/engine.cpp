@@ -720,7 +720,7 @@ int PassTokens() {
   }();
   return n;
 }
-constexpr int kGemvTokens = 8;
+constexpr int kGemvTokens = 8;  // rows on the GEMV kernels outside verify (verify: up to gpu::kGemvMaxTokens)
 
 struct Scratch {
   DeviceAlloc mem;
@@ -754,6 +754,11 @@ struct Scratch {
   std::uint32_t* HKEPT = nullptr;  // [kMaxVerify]
   float* GHIST = nullptr;
   bf16* CHIST = nullptr;
+  // Batched verify (allocated on first use): MTP input states per group [kMaxBatchRows][D], GDP state history
+  // per GDP slot [kMaxBatchRows][H][V][K] (groups take consecutive rows), conv history per group.
+  bf16* HPB = nullptr;
+  float* GHISTB = nullptr;
+  bf16* CHISTB = nullptr;
   int capacity = 0;
 };
 
@@ -783,10 +788,11 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->Q8 = f(T * c.idx_heads * c.idx_dim), s->WEFF = f(T * c.idx_heads);
   s->SC = f(capacity);
   s->PART = f(gpu::AttentionScratchFloats(std::max(capacity, c.idx_topk), c.n_heads, c.head_dim));
-  s->LOGITS = f(static_cast<std::size_t>(Engine::kMaxVerify) * c.vocab);
-  s->COARSE = f(static_cast<std::size_t>(Engine::kMaxVerify) * c.vocab);
-  s->HPEAKS = f(static_cast<std::size_t>(Engine::kMaxVerify) * (gpu::kHeadSeeds + 1));
-  s->HKEPT = static_cast<std::uint32_t*>(s->mem.Get(Engine::kMaxVerify * 4));
+  constexpr std::size_t kRows = std::max(Engine::kMaxVerify, Engine::kMaxBatchRows);
+  s->LOGITS = f(kRows * c.vocab);
+  s->COARSE = f(kRows * c.vocab);
+  s->HPEAKS = f(kRows * (gpu::kHeadSeeds + 1));
+  s->HKEPT = static_cast<std::uint32_t*>(s->mem.Get(kRows * 4));
   s->IDS = static_cast<std::int32_t*>(s->mem.Get(slots * 4));
   s->SEL = static_cast<std::int32_t*>(s->mem.Get(c.idx_topk * 4));
   s->TOK = static_cast<std::int32_t*>(s->mem.Get(T * 4));
@@ -836,6 +842,24 @@ Scratch* GetScratch(const Config& c, int capacity) {
   s->CHIST = b(static_cast<std::size_t>(c.n_gdp) * (3 + Engine::kMaxVerify) * C);
   return s.get();
 }
+
+void EnsureBatchScratch(const Config& c, Scratch* x) {
+  if (x->GHISTB) return;
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
+  const std::size_t gh = static_cast<std::size_t>(c.n_gdp) * Engine::kMaxBatchRows * hvk * 4;
+  const std::size_t ch = static_cast<std::size_t>(Engine::kMaxBatchRows) * c.n_gdp * (3 + Engine::kMaxVerify) * C * 2;
+  x->HPB = static_cast<bf16*>(x->mem.Get(static_cast<std::size_t>(Engine::kMaxBatchRows) * c.dim * 2));
+  x->GHISTB = static_cast<float*>(x->mem.Get(gh));
+  x->CHISTB = static_cast<bf16*>(x->mem.Get(ch));
+  std::fprintf(stderr, "nemochonk: batched verify scratch %.0f MB\n", (gh + ch) / 1048576.0);
+}
+
+int MaxCapacity(std::span<const RowGroup> groups) {
+  int cap = 0;
+  for (const auto& g : groups) cap = std::max(cap, g.s->capacity);
+  return cap;
+}
 }  // namespace
 
 void Engine::Forward(Session& s, const std::vector<std::int32_t>& tokens, std::vector<float>* logits,
@@ -866,7 +890,8 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens, float* lo
   for (std::size_t i = 0; i < tokens.size(); i += pass) {
     const int T = static_cast<int>(std::min<std::size_t>(pass, tokens.size() - i));
     const bool last = i + T == tokens.size();
-    Chunk(s, tokens.data() + i, T, last && logits ? 1 : 0, false, prompt, dump);
+    const RowGroup g{&s, 0, T, s.pos, GetScratch(cfg_, s.capacity)->HP};
+    Chunk({&g, 1}, tokens.data() + i, last && logits ? 1 : 0, false, prompt, dump);
     if (last) {
       Scratch* x = GetScratch(cfg_, s.capacity);
       const std::size_t row = static_cast<std::size_t>(cfg_.streams) * cfg_.dim;
@@ -909,7 +934,8 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
     const MtpW& t = m_->mtp;
     gpu::RmsNormRows(m_->emb, Dm, x->TOKM + k, 1, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
     gpu::RmsNormRows(k ? x->HM : x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
-    MtpPass(s, s.pos + k, 1, true, false);
+    const RowGroup g{&s, 0, 1, s.pos + k, x->HP};
+    MtpPass({&g, 1}, 1, true, false);
     const int dn = t.head_n + static_cast<int>(s.draft_extra_ids.size());
     if (t.head_n && pick) gpu::ExpandLogits(x->LOGITS + c.vocab, dn, s.draft_map, x->LOGITS, c.vocab, st);
     if (pick) {
@@ -933,7 +959,7 @@ bool Engine::CanScreenHead() const { return m_->head_radius != nullptr; }
 
 std::uint32_t Engine::LastScreenKept() const {
   Scratch* x = GetScratch(cfg_, 1);
-  std::uint32_t k[kMaxVerify] = {};
+  std::uint32_t k[kMaxBatchRows] = {};
   Check(hipMemcpy(k, x->HKEPT, sizeof(k), hipMemcpyDeviceToHost), "kept");
   std::uint32_t sum = 0;
   for (const auto v : k) sum += v;
@@ -941,54 +967,98 @@ std::uint32_t Engine::LastScreenKept() const {
 }
 
 void Engine::Verify(Session& s, std::span<const std::int32_t> tokens, float* logits, double head_margin) {
+  const VerifyItem item{&s, tokens, logits};
+  VerifyBatch({&item, 1}, head_margin);
+}
+
+void Engine::VerifyBatch(std::span<const VerifyItem> items, double head_margin) {
   if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
-  if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
-  const int T = static_cast<int>(tokens.size());
-  if (T < 1 || T > kMaxVerify || s.pos + T > s.capacity) throw std::invalid_argument("nemochonk: verify rows");
-  for (const auto t : tokens)
-    if (t < 0 || t >= cfg_.vocab) throw std::invalid_argument("nemochonk: token id out of range");
-  if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(T));
-  s.coherent = false;
-  const int pos0 = s.pos;
-  MtpFrontierHidden(s);
+  const int G = static_cast<int>(items.size());
+  if (G < 1) throw std::invalid_argument("nemochonk: empty verify batch");
+  int R = 0, cap = 0;
+  for (int i = 0; i < G; ++i) {
+    const VerifyItem& it = items[i];
+    Session& s = *it.s;
+    if (!s.coherent) throw std::logic_error("nemochonk: session is restoring or failed");
+    const int T = static_cast<int>(it.tokens.size());
+    if (T < 1 || T > kMaxVerify || s.pos + T > s.capacity) throw std::invalid_argument("nemochonk: verify rows");
+    for (const auto t : it.tokens)
+      if (t < 0 || t >= cfg_.vocab) throw std::invalid_argument("nemochonk: token id out of range");
+    for (int j = 0; j < i; ++j)
+      if (items[j].s == it.s) throw std::invalid_argument("nemochonk: session twice in a verify batch");
+    R += T;
+    cap = std::max(cap, s.capacity);
+  }
+  if (G > 1 && R > kMaxBatchRows) throw std::invalid_argument("nemochonk: verify batch rows");
+  const Config& c = cfg_;
+  Scratch* x = GetScratch(c, cap);
+  if (G > 1) EnsureBatchScratch(c, x);
+  const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
+  const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
+  pending_.clear();
+  std::vector<std::int32_t> tokens;
+  tokens.reserve(R);
+  int r0 = 0, h0 = 0;
+  for (int i = 0; i < G; ++i) {
+    const VerifyItem& it = items[i];
+    Session& s = *it.s;
+    const int T = static_cast<int>(it.tokens.size());
+    if (s.hooks) s.hooks->BeforeWrite(s.pos, s.pos + static_cast<std::uint32_t>(T));
+    s.coherent = false;
+    RowGroup g{&s, r0, T, s.pos};
+    if (G == 1) {
+      g.hp = x->HP, g.ghist = x->GHIST, g.ghist_ld = kMaxVerify - 1, g.chist = x->CHIST;
+    } else {
+      g.hp = x->HPB + static_cast<std::size_t>(i) * c.dim;
+      g.ghist = x->GHISTB + static_cast<std::size_t>(h0) * hvk;
+      g.ghist_ld = kMaxBatchRows;
+      g.chist = x->CHISTB + static_cast<std::size_t>(i) * c.n_gdp * (3 + kMaxVerify) * C;
+    }
+    gpu::WideRead(s.frontier, 1, c.streams, c.dim, m_->ro_rf, m_->final_norm, c.norm_eps, g.hp, stream_);
+    pending_.push_back(g);
+    tokens.insert(tokens.end(), it.tokens.begin(), it.tokens.end());
+    r0 += T;
+    h0 += T - 1;
+  }
   head_margin_ = m_->head_radius ? head_margin : std::numeric_limits<double>::quiet_NaN();
-  Chunk(s, tokens.data(), T, T, true, false, {});
+  Chunk(pending_, tokens.data(), R, true, false, {});
   head_margin_ = std::numeric_limits<double>::quiet_NaN();
-  s.pos = pos0;
-  verify_pos_ = pos0;
-  verify_rows_ = T;
-  Scratch* x = GetScratch(cfg_, s.capacity);
-  Check(hipMemcpyAsync(logits, x->LOGITS, static_cast<std::size_t>(T) * cfg_.vocab * 4, hipMemcpyDeviceToHost,
-                       stream_),
-        "logits");
+  for (int i = 0; i < G; ++i) {
+    const RowGroup& g = pending_[i];
+    g.s->pos = g.pos0;
+    Check(hipMemcpyAsync(items[i].logits, x->LOGITS + static_cast<std::size_t>(g.r0) * c.vocab,
+                         static_cast<std::size_t>(g.T) * c.vocab * 4, hipMemcpyDeviceToHost, stream_),
+          "logits");
+  }
   Check(hipStreamSynchronize(stream_), "sync");
 }
 
 void Engine::Commit(Session& s, int accepted) {
-  if (verify_pos_ != s.pos || accepted < 1 || accepted > verify_rows_)
+  auto it = std::find_if(pending_.begin(), pending_.end(), [&](const RowGroup& g) { return g.s == &s; });
+  if (it == pending_.end() || it->pos0 != s.pos || accepted < 1 || accepted > it->T)
     throw std::logic_error("nemochonk: commit without a matching verify");
+  const RowGroup g = *it;
+  pending_.erase(it);
   const Config& c = cfg_;
   Scratch* x = GetScratch(c, s.capacity);
   hipStream_t st = stream_;
   const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
   const std::size_t hvk = static_cast<std::size_t>(c.gdp_heads) * c.gdp_v * c.gdp_k;
-  if (accepted < verify_rows_) {
+  if (accepted < g.T) {
     for (int i = 0; i < c.n_gdp; ++i) {
-      const float* hs = x->GHIST + (static_cast<std::size_t>(i) * (kMaxVerify - 1) + (accepted - 1)) * hvk;
+      const float* hs = g.ghist + (static_cast<std::size_t>(i) * g.ghist_ld + (accepted - 1)) * hvk;
       Check(hipMemcpyAsync(s.ssm[i], hs, hvk * 4, hipMemcpyDeviceToDevice, st), "commit");
-      const bf16* cs = x->CHIST + (static_cast<std::size_t>(i) * (3 + kMaxVerify) + accepted) * C;
+      const bf16* cs = g.chist + (static_cast<std::size_t>(i) * (3 + kMaxVerify) + accepted) * C;
       Check(hipMemcpyAsync(s.conv[i], cs, static_cast<std::size_t>(3) * C * 2, hipMemcpyDeviceToDevice, st),
             "commit");
     }
   }
   const std::size_t row = static_cast<std::size_t>(c.streams) * c.dim;
-  Check(hipMemcpyAsync(s.frontier, x->S + static_cast<std::size_t>(accepted - 1) * row, row * 2,
+  Check(hipMemcpyAsync(s.frontier, x->S + static_cast<std::size_t>(g.r0 + accepted - 1) * row, row * 2,
                        hipMemcpyDeviceToDevice, st),
         "frontier");
   Check(hipStreamSynchronize(st), "sync");
   s.pos += accepted;
-  verify_pos_ = -1;
-  verify_rows_ = 0;
   s.coherent = true;
 }
 
@@ -1047,6 +1117,8 @@ struct PassOps {
   hipStream_t st;
   int T;
   bool prompt;  // prefill kernels at any T (see Engine::Forward)
+  std::span<const RowGroup> groups;  // the sessions' rows (attention, keys)
+  int gemv_max = kGemvTokens;        // rows on the GEMV kernels (verify: gpu::kGemvMaxTokens)
 
   // rows: a row count other than T, always on the decode kernels (the head's logit rows).
   void gemv(const Mat& m, const bf16* in, int ldx, void* out, int ldo, gpu::Epi epi, bool aq, int rows = 0) const {
@@ -1061,7 +1133,7 @@ struct PassOps {
     g.epi = epi;
     g.act_quant = aq;
     g.xq = x->XQ;
-    if (n <= kGemvTokens && (rows || !prompt)) {
+    if (n <= gemv_max && (rows || !prompt)) {
       gpu::Gemv(g, st);
       return;
     }
@@ -1102,13 +1174,17 @@ struct PassOps {
     gpu::GemvPair(g1, g2, st);
   }
 
-  // DSA on x->A (normed input) at rows pos0..pos0+T-1 of DSA slot `slot`: stores the rows' keys and, unless
-  // keys_only, attends and writes x->M.
-  void Dsa(const DsaW& w, Session& s, int slot, int pos0, bool keys_only) const {
+  // DSA on x->A (normed input) for each group's rows at its positions, DSA slot `slot`: stores the rows' keys and,
+  // unless keys_only, attends and writes x->M.
+  void Dsa(const DsaW& w, int slot, bool keys_only) const {
     const int Dm = c.dim, qd = c.n_heads * c.head_dim, QKVW = qd + 2 * c.head_dim;
     gemv(w.qkv, x->A, Dm, x->QKV, QKVW, gpu::Epi::kBf16, true);
-    gpu::KvStore(x->QKV + qd, QKVW, T, c.head_dim, s.kc[slot], s.ks[slot], pos0, st);
-    gpu::KvStore(x->QKV + qd + c.head_dim, QKVW, T, c.head_dim, s.vc[slot], s.vs[slot], pos0, st);
+    for (const RowGroup& g : groups) {
+      Session& s = *g.s;
+      const bf16* q = x->QKV + static_cast<std::size_t>(g.r0) * QKVW;
+      gpu::KvStore(q + qd, QKVW, g.T, c.head_dim, s.kc[slot], s.ks[slot], g.pos0, st);
+      gpu::KvStore(q + qd + c.head_dim, QKVW, g.T, c.head_dim, s.vc[slot], s.vs[slot], g.pos0, st);
+    }
     const int kw = c.idx_dim + c.idx_heads;
     if (!keys_only) {
       gpu::LayerNorm(x->A, Dm, T, Dm, w.qn_w, w.qn_b, c.idx_eps, x->LNA, Dm, st);
@@ -1116,57 +1192,63 @@ struct PassOps {
     }
     gemv(w.kwp, x->A, Dm, x->KW, kw, gpu::Epi::kBf16, false);
     gpu::LayerNorm(x->KW, kw, T, c.idx_dim, w.kn_w, w.kn_b, c.idx_eps, x->KI, c.idx_dim, st);
-    gpu::IndexerKeyStore(x->KI, c.idx_dim, T, c.idx_dim, s.ic[slot], s.is[slot], pos0, st);
+    for (const RowGroup& g : groups)
+      gpu::IndexerKeyStore(x->KI + static_cast<std::size_t>(g.r0) * c.idx_dim, c.idx_dim, g.T, c.idx_dim,
+                           g.s->ic[slot], g.s->is[slot], g.pos0, st);
     if (keys_only) return;
     const float wscale = 1.0f / std::sqrt(static_cast<float>(c.idx_dim)) / std::sqrt(static_cast<float>(c.idx_heads));
     gpu::IndexerQuery(x->QI, c.idx_heads * c.idx_dim, x->KW + c.idx_dim, kw, T, c.idx_heads, c.idx_dim, wscale, x->Q8,
                       x->WEFF, x->Q16, st);
-    gpu::IdxArgs ia{};
-    ia.q8 = x->Q8;
-    ia.q16 = x->Q16;
-    ia.w_eff = x->WEFF;
-    ia.codes = s.ic[slot];
-    ia.scales = s.is[slot];
-    ia.T = T;
-    ia.pos0 = pos0;
-    ia.topk = c.idx_topk;
-    ia.hist = x->IHIST;
-    ia.prefix = x->IPREFIX;
-    ia.need = x->INEED;
-    ia.above = x->IABOVE;
-    ia.ties = x->ITIES;
-    ia.words = x->iwords;
-    ia.sel = x->ISEL;
-    ia.stored = x->ISCORES;
-    ia.stored_ld = static_cast<std::size_t>(s.capacity);
-    ia.stored_rows = x->istored_rows;
-    ia.list = x->ILIST;
-    ia.list_count = x->ILCOUNT;
     static const bool pairs = [] {  // NEMOCHONK_IDX_PAIRS=0: digits 3 and the emit read the whole list
       const char* e = std::getenv("NEMOCHONK_IDX_PAIRS");
       return !(e && *e == '0');
     }();
-    if (pairs) ia.list2_count = x->ILCOUNT + x->istored_rows;
-    gpu::IndexerTopK(ia, st);
-    gpu::AttnRowsArgs ar{};
-    ar.q = x->QKV;
-    ar.ldq = QKVW;
-    ar.H = c.n_heads;
-    ar.D = c.head_dim;
-    ar.T = T;
-    ar.pos0 = pos0;
-    ar.topk = c.idx_topk;
-    ar.kc = s.kc[slot];
-    ar.ks = s.ks[slot];
-    ar.vc = s.vc[slot];
-    ar.vs = s.vs[slot];
-    ar.sel = x->ISEL;
-    ar.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
-    ar.partial = x->APART;
-    ar.out = x->AO;
-    ar.ldo = qd;
-    if (prompt) ar.path = 2;
-    gpu::AttentionRows(ar, st);
+    const std::size_t qrow = static_cast<std::size_t>(c.idx_heads) * c.idx_dim;
+    for (const RowGroup& g : groups) {  // top-k and attention per session (scratch reused in stream order)
+      Session& s = *g.s;
+      gpu::IdxArgs ia{};
+      ia.q8 = x->Q8 + g.r0 * qrow;
+      ia.q16 = x->Q16 + g.r0 * qrow;
+      ia.w_eff = x->WEFF + static_cast<std::size_t>(g.r0) * c.idx_heads;
+      ia.codes = s.ic[slot];
+      ia.scales = s.is[slot];
+      ia.T = g.T;
+      ia.pos0 = g.pos0;
+      ia.topk = c.idx_topk;
+      ia.hist = x->IHIST;
+      ia.prefix = x->IPREFIX;
+      ia.need = x->INEED;
+      ia.above = x->IABOVE;
+      ia.ties = x->ITIES;
+      ia.words = x->iwords;
+      ia.sel = x->ISEL;
+      ia.stored = x->ISCORES;
+      ia.stored_ld = static_cast<std::size_t>(s.capacity);
+      ia.stored_rows = x->istored_rows;
+      ia.list = x->ILIST;
+      ia.list_count = x->ILCOUNT;
+      if (pairs) ia.list2_count = x->ILCOUNT + x->istored_rows;
+      gpu::IndexerTopK(ia, st);
+      gpu::AttnRowsArgs ar{};
+      ar.q = x->QKV + static_cast<std::size_t>(g.r0) * QKVW;
+      ar.ldq = QKVW;
+      ar.H = c.n_heads;
+      ar.D = c.head_dim;
+      ar.T = g.T;
+      ar.pos0 = g.pos0;
+      ar.topk = c.idx_topk;
+      ar.kc = s.kc[slot];
+      ar.ks = s.ks[slot];
+      ar.vc = s.vc[slot];
+      ar.vs = s.vs[slot];
+      ar.sel = x->ISEL;
+      ar.scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+      ar.partial = x->APART;
+      ar.out = x->AO + static_cast<std::size_t>(g.r0) * qd;
+      ar.ldo = qd;
+      if (prompt) ar.path = 2;
+      gpu::AttentionRows(ar, st);
+    }
     gemv(w.wo, x->AO, qd, x->M, Dm, gpu::Epi::kBf16, true);
   }
 
@@ -1175,7 +1257,7 @@ struct PassOps {
     const int Dm = c.dim;
     gemv_pair(w.gate, x->LG, c.n_experts, gpu::Epi::kF32, w.down, x->Z, c.latent, gpu::Epi::kBf16, x->R, Dm);
     gpu::Router(x->LG, T, c.n_experts, w.bias, c.top_k, c.routed_scale, x->IDS, x->WTS, st);
-    if (T <= kGemvTokens && !prompt) {
+    if (T <= gemv_max && !prompt) {
       gpu::GemvArgs g;
       g.m = w.e1;
       g.x = x->Z;
@@ -1188,6 +1270,13 @@ struct PassOps {
       g.act_quant = true;
       g.xq = x->XQ;
       g.epi = gpu::Epi::kRelu2Expert;
+      if (groups.size() > 1 && w.e1.tile && w.e2.tile) {  // several sessions: each expert read once for its slots
+        gpu::ExpertPlan(x->IDS, g.slots, c.n_experts, x->ORDER, x->WORK, x->NWORK, st, gpu::kGemvExpertTile);
+        g.order = x->ORDER;
+        g.work = x->WORK;
+        g.work_count = x->NWORK;
+        g.max_work = gpu::MaxExpertWork(g.slots, c.n_experts, gpu::kGemvExpertTile);
+      }
       gpu::Gemv(g, st);
       g.m = w.e2;
       g.x = x->EH;
@@ -1232,10 +1321,11 @@ struct PassOps {
 };
 }  // namespace
 
-void Engine::MtpPass(Session& s, int pos0, int T, bool full, bool prompt) {
+void Engine::MtpPass(std::span<const RowGroup> groups, int T, bool full, bool prompt) {
   const Config& c = cfg_;
-  Scratch* x = GetScratch(c, s.capacity);
-  const PassOps ops{c, x, stream_, T, prompt};
+  Scratch* x = GetScratch(c, MaxCapacity(groups));
+  const PassOps ops{c, x, stream_, T, prompt, groups, T <= gpu::kGemvMaxTokens && groups.size() > 1
+                                                          ? gpu::kGemvMaxTokens : kGemvTokens};
   const MtpW& t = m_->mtp;
   const int Dm = c.dim;
   ops.gemv(t.linear, x->CAT, 2 * Dm, x->MS, Dm, gpu::Epi::kBf16, true);
@@ -1248,8 +1338,10 @@ void Engine::MtpPass(Session& s, int pos0, int T, bool full, bool prompt) {
   a.out[0] = {t.one, t.attn_norm, x->A, false};
   a.out[1] = {t.one, t.sc_norm, x->R, false};
   gpu::WideStep(a, T, stream_);
-  ops.Dsa(t.dsa, s, c.n_dsa, pos0, !full);
+  ops.Dsa(t.dsa, c.n_dsa, !full);
   if (!full) return;
+  if (groups.size() != 1 || T != 1) throw std::logic_error("MtpPass: full passes are single rows");
+  Session& s = *groups[0].s;
   a.u = x->M;
   a.ret = a.wr = t.one;
   a.reads = 1;
@@ -1296,21 +1388,29 @@ void Engine::NoteDraftTokens(Session& s, const std::int32_t* tokens, int T) {
           "draft map");
 }
 
-void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows, bool verify, bool prompt,
-                   const std::function<void(const BlockDump&)>& dump) {
-  NoteDraftTokens(s, tokens, T);
+void Engine::Chunk(std::span<const RowGroup> groups, const std::int32_t* tokens, int logit_rows, bool verify,
+                   bool prompt, const std::function<void(const BlockDump&)>& dump) {
+  int T = 0;
+  for (const RowGroup& g : groups) {
+    if (g.r0 != T || g.T < 1) throw std::logic_error("Chunk: groups");
+    NoteDraftTokens(*g.s, tokens + g.r0, g.T);
+    T += g.T;
+  }
+  const bool batch = groups.size() > 1;
+  if (batch && (!verify || !images_.empty() || dump)) throw std::logic_error("Chunk: batches are verify passes");
   const Config& c = cfg_;
-  Scratch* x = GetScratch(c, s.capacity);
+  Scratch* x = GetScratch(c, MaxCapacity(groups));
   hipStream_t st = stream_;
-  const PassOps ops{c, x, st, T, prompt};
+  const PassOps ops{c, x, st, T, prompt, groups, batch ? gpu::kGemvMaxTokens : kGemvTokens};
   const int Dm = c.dim, NS = c.streams;
   const int C = c.gdp_heads * (c.gdp_k + c.gdp_updates * (c.gdp_k + c.gdp_v));
   const int P = C + c.gdp_heads * c.gdp_v;
-  const int pos0 = s.pos;
-  if (verify && (T > kMaxVerify || T > kGemvTokens)) throw std::logic_error("Chunk: verify rows");
+  const int pos0 = groups[0].pos0;  // single group (images)
+  if (verify && (batch ? T > std::min(kMaxBatchRows, gpu::kGemvMaxTokens) : T > std::min(kMaxVerify, kGemvTokens)))
+    throw std::logic_error("Chunk: verify rows");
   Check(hipMemcpyAsync(x->TOK, tokens, T * 4, hipMemcpyHostToDevice, st), "tokens");
   gpu::Embed(m_->emb, x->TOK, T, NS, Dm, x->S, st);
-  if (!images_.empty()) ApplyImages(s, pos0, T);
+  if (!images_.empty()) ApplyImages(*groups[0].s, pos0, T);
   const bool want_hidden = logit_rows > 0 || mtp_;
 
   // Residual-stream steps: each write is fused with the reads that follow it (WideStep).
@@ -1341,21 +1441,24 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
     if (b.mixer == Mixer::kGdp) {
       const int slot = b.gdp_slot;
       ops.gemv_pair(w.gdp.qkvz, x->P, P, gpu::Epi::kBf16, w.gdp.db, x->DB, w.gdp.db.n, gpu::Epi::kBf16, x->A, Dm);
-      gpu::GdpConv(x->P, P, T, C, w.gdp.conv, s.conv[slot], x->Y, st,
-                   verify ? x->CHIST + static_cast<std::size_t>(slot) * (3 + kMaxVerify) * C : nullptr);
-      gpu::GdpArgs ga{x->Y,       x->DB,       w.gdp.db.n, w.gdp.nexpA, w.gdp.dtb,  s.ssm[slot],
-                      x->O,       T,           c.gdp_heads, c.gdp_k,    c.gdp_v,    c.gdp_updates,
-                      1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
-      ga.prep = x->GPREP;
-      ga.rows_path = prompt;
-      if (verify)
-        ga.hist = x->GHIST +
-                  static_cast<std::size_t>(slot) * (kMaxVerify - 1) * c.gdp_heads * c.gdp_v * c.gdp_k;
-      gpu::GdpRecurrence(ga, st);
+      for (const RowGroup& g : groups) {  // per session: its conv and recurrent state
+        const std::size_t r0 = static_cast<std::size_t>(g.r0);
+        gpu::GdpConv(x->P + r0 * P, P, g.T, C, w.gdp.conv, g.s->conv[slot], x->Y + r0 * C, st,
+                     verify ? g.chist + static_cast<std::size_t>(slot) * (3 + kMaxVerify) * C : nullptr);
+        gpu::GdpArgs ga{x->Y + r0 * C, x->DB + r0 * w.gdp.db.n, w.gdp.db.n,  w.gdp.nexpA,
+                        w.gdp.dtb,     g.s->ssm[slot],          x->O + r0 * c.gdp_heads * c.gdp_v,
+                        g.T,           c.gdp_heads,             c.gdp_k,     c.gdp_v,
+                        c.gdp_updates, 1.0f / std::sqrt(static_cast<float>(c.gdp_k))};
+        ga.prep = x->GPREP;
+        ga.rows_path = prompt;
+        if (verify)
+          ga.hist = g.ghist + static_cast<std::size_t>(slot) * g.ghist_ld * c.gdp_heads * c.gdp_v * c.gdp_k;
+        gpu::GdpRecurrence(ga, st);
+      }
       gpu::GdpGateNorm(x->O, x->P + C, P, T, c.gdp_heads, c.gdp_v, w.gdp.onorm, c.norm_eps, x->G, st);
       ops.gemv(w.gdp.wo, x->G, c.gdp_heads * c.gdp_v, x->M, Dm, gpu::Epi::kBf16, false);
     } else {
-      ops.Dsa(w.dsa, s, b.dsa_slot, pos0, false);
+      ops.Dsa(w.dsa, b.dsa_slot, false);
     }
     if (b.ffn == Ffn::kNone) {
       step(x->M, nullptr, w.attn.ret, w.attn.wr, bi + 1);
@@ -1411,7 +1514,7 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
     h.ldo = c.vocab;
     h.margin = head_margin_;
     h.kept = x->HKEPT;
-    Check(hipMemsetAsync(x->HKEPT, 0, kMaxVerify * 4, st), "kept");
+    Check(hipMemsetAsync(x->HKEPT, 0, static_cast<std::size_t>(T) * 4, st), "kept");
     gpu::HeadScreen(h, st);
     static const bool check = std::getenv("NEMOCHONK_SCREEN_CHECK") != nullptr;
     if (check) {  // every kept row equals the full head's, and every row within margin of the max was kept
@@ -1456,14 +1559,17 @@ void Engine::Chunk(Session& s, const std::int32_t* tokens, int T, int logit_rows
         gpu::RmsNormRows(x->S + static_cast<std::size_t>(a - pos0) * NS * Dm, NS * Dm, nullptr, e - a, Dm, t.norm_e,
                          c.norm_eps, x->CAT + static_cast<std::size_t>(a - pos0) * 2 * Dm, 2 * Dm, st);
     }
-    gpu::RmsNormRows(x->HP, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
-    if (T > 1)
-      gpu::RmsNormRows(x->HF, Dm, nullptr, T - 1, Dm, t.norm_h, c.norm_eps, x->CAT + 3 * Dm, 2 * Dm, st);
-    Check(hipMemcpyAsync(x->HP, x->HF + static_cast<std::size_t>(T - 1) * Dm, Dm * 2, hipMemcpyDeviceToDevice, st),
-          "mtp");
-    MtpPass(s, pos0, T, false, prompt);
+    for (const RowGroup& g : groups) {
+      const std::size_t r0 = static_cast<std::size_t>(g.r0);
+      gpu::RmsNormRows(g.hp, Dm, nullptr, 1, Dm, t.norm_h, c.norm_eps, x->CAT + r0 * 2 * Dm + Dm, 2 * Dm, st);
+      if (g.T > 1)
+        gpu::RmsNormRows(x->HF + r0 * Dm, Dm, nullptr, g.T - 1, Dm, t.norm_h, c.norm_eps,
+                         x->CAT + (r0 + 1) * 2 * Dm + Dm, 2 * Dm, st);
+      Check(hipMemcpyAsync(g.hp, x->HF + (r0 + g.T - 1) * Dm, Dm * 2, hipMemcpyDeviceToDevice, st), "mtp");
+    }
+    MtpPass(groups, T, false, prompt);
   }
-  s.pos += T;
+  for (const RowGroup& g : groups) g.s->pos += g.T;
 }
 
 

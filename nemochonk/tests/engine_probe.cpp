@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
   std::vector<std::int32_t> tokens;
   // --vision DIR: encode DIR/pixels.f32 ([3][H][W], size in DIR/size.txt "W H") and write DIR/gpu_embeds.bf16.
   std::string vision_dir;
+  std::vector<std::string> batch_texts;  // --batch-texts a.txt:b.txt:...: batched MTP decode of these prompts
   int gen = 0, ctx = 8192;
   std::size_t prefill_chunk = 8;
   LoadOptions opt;
@@ -62,6 +63,10 @@ int main(int argc, char** argv) {
       }
       tokens = {1};
       for (const auto id : tok->Encode(text)) tokens.push_back(static_cast<std::int32_t>(id));
+    } else if (a == "--batch-texts") {
+      std::stringstream ss(next());
+      std::string f;
+      while (std::getline(ss, f, ':')) batch_texts.push_back(f);
     } else if (a == "--save-tokens") {
       std::ofstream f(next());
       for (std::size_t j = 0; j < tokens.size(); ++j) f << (j ? "," : "") << tokens[j];
@@ -130,6 +135,123 @@ int main(int argc, char** argv) {
       std::ofstream(vision_dir + "/gpu_embeds.bf16", std::ios::binary)
           .write(reinterpret_cast<const char*>(rows.data()), rows.size() * 2);
       if (tokens.empty()) return 0;
+    }
+    if (!batch_texts.empty()) {
+      // Greedy MTP decode of each prompt alone (reference), then of all together (Engine::VerifyBatch): same
+      // tokens expected; throughput of both.
+      auto tok = nemochonk::Tekken::Load(dir + "/tekken.json", nullptr);
+      const int N = static_cast<int>(batch_texts.size());
+      std::vector<std::vector<std::int32_t>> prompts(N);
+      for (int i = 0; i < N; ++i) {
+        std::ifstream f(batch_texts[i]);
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        prompts[i] = {1};
+        for (const auto id : tok->Encode(text)) prompts[i].push_back(static_cast<std::int32_t>(id));
+      }
+      const std::size_t V = e.Cfg().vocab;
+      static const float conf = [] {
+        const char* v = std::getenv("NEMOCHONK_MTP_CONF");
+        return v ? std::strtof(v, nullptr) : nemochonk::kDefaultMtpConf;
+      }();
+      struct Lane {
+        std::unique_ptr<Session> s;
+        std::vector<float> logits, vl;
+        std::vector<std::int32_t> out;
+        std::int32_t cand[Engine::kMaxVerify];
+        int m = 0;
+        bool done = false;
+      };
+      auto run = [&](std::vector<int> ids, bool together) {
+        std::vector<Lane> L(ids.size());
+        for (std::size_t j = 0; j < ids.size(); ++j) {
+          L[j].s = e.NewSession(ctx);
+          L[j].logits.resize(V);
+          L[j].vl.resize(Engine::kMaxVerify * V);
+          e.Prefill(*L[j].s, prompts[ids[j]], L[j].logits.data());
+        }
+        std::size_t rows = 0, steps = 0;
+        double td = 0, tv = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+          const auto d0 = std::chrono::steady_clock::now();
+          std::vector<Lane*> act;
+          for (auto& l : L) {
+            if (l.done) continue;
+            const std::int32_t t = e.Greedy(l.logits);
+            l.out.push_back(t);
+            const int n = std::min({mtp, gen - static_cast<int>(l.out.size()), l.s->capacity - l.s->pos - 1});
+            if (t == 2 || n < 1) {
+              l.done = true;
+              continue;
+            }
+            l.cand[0] = t;
+            float pr[Engine::kMaxVerify];
+            e.Draft(*l.s, t, n, l.cand + 1, {}, pr);
+            l.m = Engine::DraftsToVerify(pr, n, conf);
+            act.push_back(&l);
+          }
+          if (act.empty()) break;
+          int R = 0;
+          for (auto* l : act) R += l->m + 1;
+          while (act.size() > 1 && R > Engine::kMaxBatchRows) {
+            Lane* lg = *std::max_element(act.begin(), act.end(), [](Lane* a, Lane* b) { return a->m < b->m; });
+            if (!lg->m) break;
+            --lg->m, --R;
+          }
+          const auto v0 = std::chrono::steady_clock::now();
+          td += std::chrono::duration<double>(v0 - d0).count();
+          if (together && act.size() > 1) {
+            std::vector<Engine::VerifyItem> items;
+            for (auto* l : act) items.push_back({l->s.get(), {l->cand, static_cast<std::size_t>(l->m + 1)}, l->vl.data()});
+            e.VerifyBatch(items, screen);
+          } else {
+            for (auto* l : act) e.Verify(*l->s, {l->cand, static_cast<std::size_t>(l->m + 1)}, l->vl.data(), screen);
+          }
+          rows += R;
+          ++steps;
+          tv += std::chrono::duration<double>(std::chrono::steady_clock::now() - v0).count();
+          for (auto* l : act) {
+            int acc = 0;
+            for (int k = 0; k < l->m; ++k) {
+              const float* row = l->vl.data() + k * V;
+              if (static_cast<std::int32_t>(std::max_element(row, row + V) - row) != l->cand[k + 1]) break;
+              l->out.push_back(l->cand[k + 1]);
+              ++acc;
+              if (l->cand[k + 1] == 2) break;
+            }
+            e.Commit(*l->s, acc + 1);
+            l->logits.assign(l->vl.begin() + acc * V, l->vl.begin() + (acc + 1) * V);
+            if (static_cast<int>(l->out.size()) >= gen || l->out.back() == 2) l->done = true;
+          }
+        }
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::size_t total = 0;
+        for (auto& l : L) total += l.out.size();
+        std::fprintf(stderr, "%s x%zu: %zu tokens in %.2f s = %.1f tok/s (%zu steps, %.1f rows/step, %.1f ms/step: draft %.1f verify %.1f)\n",
+                     together ? "batched" : "serial", ids.size(), total, dt, total / dt, steps,
+                     static_cast<double>(rows) / std::max<std::size_t>(steps, 1), 1e3 * dt / std::max<std::size_t>(steps, 1),
+                     1e3 * td / std::max<std::size_t>(steps, 1), 1e3 * tv / std::max<std::size_t>(steps, 1));
+        std::vector<std::vector<std::int32_t>> outs;
+        for (auto& l : L) outs.push_back(l.out);
+        return outs;
+      };
+      std::vector<std::vector<std::int32_t>> ref(N);
+      if (!std::getenv("BATCH_NO_REF"))
+        for (int i = 0; i < N; ++i) ref[i] = run({i}, false)[0];
+      std::vector<int> all(N);
+      for (int i = 0; i < N; ++i) all[i] = i;
+      const auto got = run(all, true);
+      int bad = 0;
+      for (int i = 0; i < N && !std::getenv("BATCH_NO_REF"); ++i) {
+        std::size_t k = 0;
+        while (k < ref[i].size() && k < got[i].size() && ref[i][k] == got[i][k]) ++k;
+        const bool same = ref[i] == got[i];
+        bad += !same;
+        std::fprintf(stderr, "prompt %d (%zu tokens): %s (first difference at %zu of %zu)\n", i, prompts[i].size(),
+                     same ? "identical" : "DIFFERENT", k, ref[i].size());
+      }
+      std::printf("{\"batch_mismatches\": %d}\n", bad);
+      return bad ? 1 : 0;
     }
     auto s = e.NewSession(ctx);
     if (!teacher_file.empty()) {

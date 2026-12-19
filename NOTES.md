@@ -887,3 +887,7 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   NEMOCHONK_GDP_CONV_CHUNK=0 = old kernel.
 - build/conv_ab.sh (2 x interleaved, tokens identical in all 8 runs): hay65k prefill 1326/1329 -> 1397/1376
   tok/s; hay16k 1441/1444 -> 1441/1428 (no change: not understood yet).
+- Tried 128-row expert work items for the prefill GEMM (RW 2 x CW 8, 128 x 256 tile, plan tile 128): bench
+  --gemm 4096 e1 14.5-15.3 -> 14.8 ms, e2 16.7-16.8 -> 16.3-16.7 (noise), and e1 not bit-identical to the
+  64-row path (rel vs reference 6.99e-7 -> 6.11e-7). Dropped: the second read of an expert's weights is cached.
+  Expert GEMMs run at 15-18 TFLOPS vs 23-28 dense (bench --gemm 4096): the gap is not weight traffic.

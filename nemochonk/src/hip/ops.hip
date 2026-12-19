@@ -375,7 +375,7 @@ __device__ __forceinline__ std::size_t RowBytes(Fmt f, int k) {
 //
 // S > 1 splits each row's groups over S waves of the block (for few, long rows), summed in order through LDS.
 //
-// P > 1 (S = 1): P waves share each wave's rows, wave p taking tokens [p * T, p * T + T) (the rows' weights come
+// P > 1: P waves share each wave's rows, wave p taking tokens [p * c, p * c + c), c = ceil(tokens / P) <= T (the rows' weights come
 // from the cache for all but one): fewer accumulators per wave, the same sums.
 template <Fmt F, int T, int R, int U, int S, int P = 1>
 __device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
@@ -392,8 +392,9 @@ __device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
   std::size_t out_row = 0;
   int tokens = a.tokens;
   if constexpr (P > 1) {
-    const int t0 = (wave / S % P) * T;
-    tokens = min(T, a.tokens - t0);
+    const int per = (a.tokens + P - 1) / P;  // balanced parts (<= T: the dispatch keeps a.tokens <= P * T)
+    const int t0 = (wave / S % P) * per;
+    tokens = min(per, a.tokens - t0);
     if constexpr (S == 1) {
       if (tokens <= 0) return;
     } else {  // no early return: S > 1 waves meet at a barrier
@@ -700,6 +701,7 @@ void GemvFmt(const GemvArgs& a, hipStream_t stream) {
   else if (a.tokens <= 2) GemvRows<F, 2>(a, stream);
   else if (a.tokens <= 4) GemvRows<F, 4>(a, stream);
   else if (a.tokens <= 8) GemvRows<F, 8>(a, stream);
+  else if (a.tokens <= 12) GemvRows<F, 12>(a, stream);  // 9-12 rows: the token split stays balanced (6 + 6)
   else GemvRows<F, 16>(a, stream);
 }
 

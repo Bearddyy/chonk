@@ -849,3 +849,15 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   64.6 tok/s. Server 1 / 8 seats 53.7 / 120.6 tok/s; api 5/5, cache 10/10. Script: build/single_ab.sh.
 - Tried GEMV token split P = 4 (4 waves per row set, a quarter of the tokens each, S <= 2): 16-row 18432x3072
   q8 422-429 -> 488-494 us, fp8 462-471 -> 547-559; bf16/fp4 and 3072x4096 within noise. Dropped (reverted).
+
+## Multi-token GEMV: balanced token split and a 12-token kernel (2026-12-19)
+- rocprof at 8 seats (probe, after adaptive drafts): span 4123 ms, busy 3757 (91%): dense GEMV 1652 ms, grouped
+  experts 1573 ms (0.71 ms/call; ~99 distinct of 512 experts x 1.67 MB per layer-matrix at 11 rows ~ 0.69 ms at
+  240 GB/s: at the floor), attention 131, GDP 92+20 ms.
+- The P = 2 split gave wave 0 tokens [0, T) and wave 1 the rest: 11 rows on the 16-token kernel ran 8 + 3 and
+  cost about as much as 16 (q8 18432x3072 407 vs 425 us). Now c = ceil(tokens / 2) each, and 9-12 rows use a
+  T = 12 kernel. Same sums per (row, token): bit-identical (gemv_bench all formats).
+- gemv_bench one call, us (q8 / fp4, 18432x3072): 11 rows 407 -> 343 / 424 -> 332; 13 rows 375 / 382;
+  3072x4096 q8 11 rows 103 -> 98.
+- Probe: x8 118.7 -> 120.9 / 119.9, x4 89.6 -> 93.6 tok/s; 8/8 identical; regress1 identical.
+- Server 1/2/4/8 seats: 53.4 / 74.8 / 102.9 / 122.6 tok/s (was 53.5 / 73.6 / 97.4 / 122.2); api 5/5, cache 10/10.

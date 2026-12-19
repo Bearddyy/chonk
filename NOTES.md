@@ -942,3 +942,7 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   scratch does not fit in the ~5.6 GB left after load.
 - The crash wrote a 110 GB GPU core dump (gpucore.<pid>.gpu) into the working directory (now gitignored).
   Before more OOM-risk tests: free disk / disable GPU core dumps.
+- 7 x 1M (HSA_COREDUMP_PATTERN=/dev/null, disk watchdog): load 100.9 GB used, host available 20.1 GB, cache grant
+  11.7 GB. Under load 0 errors: 1 seat 53.5 tok/s; 7 seats 118.2 aggregate (18-23 each); 7 x 32K prompts at once
+  144.6 s wall incl. prefill, decode 20-27 per seat; api 5/5, cache 10/10. Peak GTT used 107.8 GB of 112.6,
+  min host MemAvailable 7.7 GB. Works, thin margin; deep (500K+) prompts on many seats and vision not tested.

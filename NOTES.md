@@ -744,3 +744,30 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - NPU present: /dev/accel/accel0 (crw-rw-rw-), amdxdna loaded (kernel 7.1.8), firmware 17f0_10/11; no userspace
   (XRT/toolchain) installed.
 
+
+## NPU measurements (2026-12-19, user approved; tools/npu/, working copy in build/npu/)
+- Setup, no system packages: podman image `chonk-npu:base` (tools/npu/Containerfile: Ubuntu 26.04 + its
+  libxrt-npu2 / libxrt-utils-npu 2.21.75, ~20 MB of packages); venv build/npu/venv with mlir_aie 1.5.0 (279 MB
+  wheel) + llvm-aie (Peano) 22.0.0.2026120415 (156 MB); mlir-aie v1.5.0 shallow clone in build/npu/src. Run with
+  `build/npu/run.sh '. /w/env.sh; ...'` (`--device /dev/accel/accel0`).
+- Host memlock is 8 MB (rootless podman cannot raise it) and XRT maps its 64 MB heap with MAP_LOCKED (EAGAIN).
+  Workaround without changing limits: LD_PRELOAD tools/npu/nolock.c strips MAP_LOCKED (pages are not pre-locked;
+  the driver pins its buffers itself). All tests below pass with it.
+- `xrt-smi validate`: RyzenAI-npu5, firmware 1.1.2.65, Default power mode (performance mode needs admin, not
+  tried). On-tile GEMM 51.0 TOPS int8 (222 cycles, data already in tiles); dispatch latency 47-53 us;
+  ~72-75K ops/s.
+- DRAM bandwidth via the NPU (getting_started/00_memcpy, 8 columns x 2 channels): 76-83 GB/s read+write
+  (17-268 MB transfers), i.e. ~40 GB/s each way.
+- Not extra bandwidth: GPU read stream alone 242 GB/s; with the NPU memcpy running the GPU drops to ~200 and the
+  NPU to ~54 (total ~254). The NPU shares the same DRAM limit: no use for decode.
+- Real GEMM (whole_array, 8 columns, 2048-4096 x 3072 x 3072, verified): int8->i8/i16/i32 8.6-9.2 TOPS (best
+  tiles m64 k64-128 n64; 64x128x64 with i32 out does not fit tile memory); bf16->f32 2.7 TFLOPS, 3.3 with bfp16
+  emulation; bf16->bf16 fails the example's own result check (tolerance API error), not measured.
+- Concurrency with a real prefill (tools/npu/pf.sh: 16.9K probe prefill, alternating NPU off/on, GPU cooled to
+  50 C before each): GPU 11.83/11.75/11.66 s off vs 11.96/11.96/12.06 s on (+2.1%); NPU int8 GEMM 9.4 TOPS alone,
+  7.25 during the prefill.
+- Estimate if offloaded: only the dense Q8 GEMMs (23% of prefill, ~27 TFLOPS on the GPU) map onto the NPU's int8
+  path (experts are MXFP4: no native path; bf16 is too slow). Best split gives the NPU ~21% of that work: ~5% of
+  prefill, minus the 2.1% GPU slowdown, minus ~0.5 ms dispatch per call and HIP<->XRT sync: net ~0-3%. A tuned
+  kernel at 15-25 TOPS could make it ~5-8%, but needs per-group scales in the NPU kernel, XRT inside gufo and the
+  memlock workaround. Not worth it for this model; no decode gain at all.

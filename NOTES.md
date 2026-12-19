@@ -932,3 +932,13 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - pi calculator at the new default (low, 2b74b9c): 94.8 s, 6 turns (bash 2, write 2, rewind 1), 4727 out
   (2162 reasoning), 51.7 tok/s, max ctx 6.9K, 21/21, 0 tool errors; 212-line calc.py + 37-line test file. Banner
   is a garbled word ("decle"). vs high (run 2): 188.7 s, 9249 out. vs Qwen Flash Next: 624.2 s.
+
+### 8 seats x 1M: does NOT fit (2026-12-19, dist/gufo 2b74b9c)
+- Load (build/mem_probe.sh): 4 x 1M gpu_device_used 82.9 GB, host available 38.3 GB, RAM prompt cache grant
+  21.2 GB; 8 x 1M 107.0 GB used of gpu_device_total 112.6 GB (GTT 118.1e9 B), host available 14.1 GB, cache
+  grant 8.6 GB. ~6 GB per extra 1M seat, as estimated.
+- Under load (8 x 1M, first request of concurrency_bench): `hipMalloc: out of memory`, status 500, then
+  HSA_STATUS_ERROR_MEMORY_FAULT and abort. Host MemAvailable fell to 9.0 GB. Lazily allocated per-request
+  scratch does not fit in the ~5.6 GB left after load.
+- The crash wrote a 110 GB GPU core dump (gpucore.<pid>.gpu) into the working directory (now gitignored).
+  Before more OOM-risk tests: free disk / disable GPU core dumps.

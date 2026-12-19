@@ -724,3 +724,13 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - Lossless ceiling (order-0 entropy): Q8 7.68 of 8 bits, MXFP4 3.89 of 4: ~3-4%. Not worth a decoder.
 - JPEG-like transform coding: adjacent-weight correlation |r| < 0.003; 8x8 DCT energy compaction equals white
   noise (49.3% vs 49.2% in the top 8 of 64). Video/hardware decoders: also output to DRAM (no bandwidth saved).
+- Near-duplicates (build/wstats/near.py): some rows have a similar partner within a layer (wk 3.5% of rows > 0.5
+  cosine, shared w1 0.29% > 0.9, best 0.993; random 0%), little across layers; 32-weight groups barely above
+  random (best 0.91 vs 0.88). Even 0.993 is ~12% error, vs ~2% for Q6 rounding: no lossless or Q8-quality reuse.
+- Transform coding (klt.py, shared_basis.py; high-rate gain at equal MSE, lossy-equivalent): own singular basis
+  0.5-1.5 bits/weight on square/tall matrices (bases ~9 MB each, ~GB in all: not cache-resident). One shared
+  residual-stream basis (fits the 32 MB cache): 0.0-0.34, mean 0.16 bits/weight (~2%). (Own-basis numbers for
+  matrices with fewer rows than 3072 are rank-deficiency artifacts.)
+- Bound: bytes over the bus per step >= H(weights | on-chip state); on-chip state <= ~32 MB vs 5.5 GB read per
+  step, so lossless schemes save at most the ~3-4% entropy gap + ~0.6%, wherever the decoder runs.
+

@@ -471,6 +471,11 @@ class Runner final : public ext::HipTextModelRunner {
     for (std::size_t i = 0; i < decodes.size(); ++i)
       if (specs[i] && specs[i]->draft_n) drafting.push_back(i);
     if (!drafting.empty()) {
+      // Drafts that fit the verify rows: one row per request, plus the drafts already made (sampled requests).
+      int budget = Engine::kMaxBatchRows;
+      for (std::size_t i = 0; i < decodes.size(); ++i)
+        if (specs[i]) budget -= 1 + (specs[i]->draft_n ? 0 : specs[i]->n);
+      budget = std::max(budget, 1);
       std::vector<Engine::DraftItem> ditems;
       for (const auto i : drafting) {
         Spec& sp = *specs[i];
@@ -481,7 +486,7 @@ class Runner final : public ext::HipTextModelRunner {
         if (ditems.size() == 1)
           engine_->Draft(*ditems[0].s, ditems[0].t0, ditems[0].n, ditems[0].drafts, {}, ditems[0].probs);
         else
-          engine_->DraftBatch(ditems);
+          engine_->DraftBatch(ditems, MtpConf(), budget);
       } catch (...) {
         failed = std::current_exception();
       }
@@ -702,16 +707,19 @@ class Runner final : public ext::HipTextModelRunner {
     auto& probs = sp.probs;
     sp.draft_n = 0;
     // Verify only the drafts likely enough to be accepted (each verified row costs ~5 ms).
-    static const float conf = [] {
-      const char* v = std::getenv("NEMOCHONK_MTP_CONF");
-      return v ? std::strtof(v, nullptr) : kDefaultMtpConf;
-    }();
-    int m = copies ? copies : Engine::DraftsToVerify(probs.data(), sp.n, conf);
+    int m = copies ? copies : Engine::DraftsToVerify(probs.data(), sp.n, MtpConf());
     for (int k = 0; k < m; ++k)  // the framing stand-ins are never proposed (the target's selection decides them)
       if (cand[k + 1] == kEndCall || cand[k + 1] == kNextCall) m = k;
     sp.m = m;
     s.verify_logits.resize(Engine::kMaxVerify * vocab);
     sp.margin = HeadMargin(*sp.work);
+  }
+  static float MtpConf() {
+    static const float conf = [] {
+      const char* v = std::getenv("NEMOCHONK_MTP_CONF");
+      return v ? std::strtof(v, nullptr) : kDefaultMtpConf;
+    }();
+    return conf;
   }
   // The step after its verify (with head margin `margin`, at most as large as sp.margin): acceptance and commit.
   ext::TextDecodeStep Finish(Spec& sp, double margin) const {

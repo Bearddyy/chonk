@@ -199,13 +199,16 @@ int main(int argc, char** argv) {
           if (together && act.size() > 1 && !serial_drafts) {
             std::vector<Engine::DraftItem> di;
             for (auto* l : act) di.push_back({l->s.get(), l->cand[0], l->n, l->cand + 1, l->pr});
-            e.DraftBatch(di);
+            // BATCH_DRAFT_ALL: every lane drafts its full count (no early stop or row budget).
+            static const bool all = std::getenv("BATCH_DRAFT_ALL") != nullptr;
+            if (all) e.DraftBatch(di);
+            else e.DraftBatch(di, conf, Engine::kMaxBatchRows - static_cast<int>(act.size()));
             if (check)
               for (auto* l : act) {
                 std::int32_t c2[Engine::kMaxVerify];
                 float p2[Engine::kMaxVerify];
                 e.Draft(*l->s, l->cand[0], l->n, c2, {}, p2);
-                for (int k = 0; k < l->n; ++k) {
+                for (int k = 0; k < l->n && l->pr[k] != 0.0f; ++k) {  // probability 0: not drafted
                   ++draft_total;
                   if (c2[k] != l->cand[k + 1] || p2[k] != l->pr[k]) ++draft_diff;
                 }

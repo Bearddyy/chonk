@@ -196,7 +196,11 @@ class Engine {
     std::int32_t* drafts = nullptr;  // [n], host
     float* probs = nullptr;          // [n], host (may be null)
   };
-  void DraftBatch(std::span<const DraftItem> items);
+  // stop_below > 0: a session stops drafting once the product of its draft probabilities is below it (the drafts a
+  // DraftsToVerify with that threshold would not verify); budget > 0: at most that many drafts in all (sessions with
+  // the highest products continue). Drafts not made read as token 0 with probability 0. Each step after the first
+  // then waits for the previous one (a small read of its tokens and probabilities).
+  void DraftBatch(std::span<const DraftItem> items, float stop_below = 0.0f, int budget = 0);
   // How many of n drafts to verify: the longest prefix whose cumulative draft probability is >= threshold
   // (each verified row costs about a quarter of a token; rows unlikely to be accepted are not worth it).
   static int DraftsToVerify(const float* probs, int n, float threshold) {

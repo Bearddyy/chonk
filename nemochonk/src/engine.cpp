@@ -959,7 +959,7 @@ void Engine::Draft(Session& s, std::int32_t t0, int n, std::int32_t* drafts,
   Check(hipStreamSynchronize(st), "draft");
 }
 
-void Engine::DraftBatch(std::span<const DraftItem> items) {
+void Engine::DraftBatch(std::span<const DraftItem> items, float stop_below, int budget) {
   if (!mtp_) throw std::logic_error("nemochonk: no MTP head");
   const int G = static_cast<int>(items.size());
   if (G < 1 || G > kMaxBatchRows) throw std::invalid_argument("nemochonk: draft batch size");
@@ -981,7 +981,7 @@ void Engine::DraftBatch(std::span<const DraftItem> items) {
   Scratch* x = GetScratch(c, cap);
   EnsureBatchScratch(c, x);
   hipStream_t st = stream_;
-  // Rows by draft count, longest first: the sessions still drafting at step k are rows 0 .. active(k) - 1.
+  // Rows by draft count, longest first (a session's rank r: its frontier at HPB row r, its first token at TOKB row r).
   std::vector<int> order(G);
   for (int i = 0; i < G; ++i) order[i] = i;
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return items[a].n > items[b].n; });
@@ -998,38 +998,87 @@ void Engine::DraftBatch(std::span<const DraftItem> items) {
   Check(hipMemcpyAsync(x->TOKB, t0.data(), 4 * G, hipMemcpyHostToDevice, st), "draft");
   const std::size_t ld = t.head_n ? static_cast<std::size_t>(t.head_n) + kMaxDraftExtra : c.vocab;
   const int steps = items[order[0]].n;
+  const bool adaptive = stop_below > 0.0f || budget > 0;
+  // act: the ranks drafting at this step, in row order; row[r]: rank r's row at the previous step.
+  std::vector<int> act;
+  std::array<int, L> row{};
+  for (int r = 0; r < G; ++r) act.push_back(r), row[r] = r;
+  std::array<float, L> cum;
+  cum.fill(1.0f);
+  int made_total = 0;
+  std::array<std::int32_t, kMaxVerify * L> tok{};  // [k][rank]
+  std::array<float, kMaxVerify * L> prob{};
+  std::array<std::int32_t, L> tk{};
+  std::array<float, L> pk{};
   std::vector<RowGroup> groups;
-  for (int k = 0; k < steps; ++k) {
-    int A = 0;
-    while (A < G && items[order[A]].n > k) ++A;
+  for (int k = 0; k < steps && !act.empty(); ++k) {
+    const int A = static_cast<int>(act.size());
+    for (int j = 0; j < A; ++j) {  // compact: rows only move down, in order, so no source is overwritten first
+      const int src = row[act[j]];
+      if (src != j) {
+        if (k)
+          Check(hipMemcpyAsync(x->HM + static_cast<std::size_t>(j) * Dm, x->HM + static_cast<std::size_t>(src) * Dm,
+                               2 * static_cast<std::size_t>(Dm), hipMemcpyDeviceToDevice, st), "draft");
+        Check(hipMemcpyAsync(x->TOKB + k * L + j, x->TOKB + k * L + src, 4, hipMemcpyDeviceToDevice, st), "draft");
+      }
+      row[act[j]] = j;
+    }
     gpu::RmsNormRows(m_->emb, Dm, x->TOKB + k * L, A, Dm, t.norm_e, c.norm_eps, x->CAT, 2 * Dm, st);
     gpu::RmsNormRows(k ? x->HM : x->HPB, Dm, nullptr, A, Dm, t.norm_h, c.norm_eps, x->CAT + Dm, 2 * Dm, st);
     groups.clear();
-    for (int r = 0; r < A; ++r) {
-      Session& s = *items[order[r]].s;
-      groups.push_back({&s, r, 1, s.pos + k, x->HPB + static_cast<std::size_t>(r) * Dm});
+    for (int j = 0; j < A; ++j) {
+      Session& s = *items[order[act[j]]].s;
+      groups.push_back({&s, j, 1, s.pos + k, x->HPB + static_cast<std::size_t>(act[j]) * Dm});
     }
     MtpPass(groups, A, true, false, x->LOGITS, ld);
-    for (int r = 0; r < A; ++r) {
-      Session& s = *groups[r].s;
-      float* row = x->LOGITS + r * ld;
-      std::int32_t* out = x->TOKB + (k + 1) * L + r;
+    for (int j = 0; j < A; ++j) {
+      Session& s = *groups[j].s;
+      float* lrow = x->LOGITS + j * ld;
+      std::int32_t* out = x->TOKB + (k + 1) * L + j;
       if (t.head_n)
-        gpu::Argmax(row, t.head_n + static_cast<int>(s.draft_extra_ids.size()), out, st, s.draft_map,
-                    x->PROBB + k * L + r);
+        gpu::Argmax(lrow, t.head_n + static_cast<int>(s.draft_extra_ids.size()), out, st, s.draft_map,
+                    x->PROBB + k * L + j);
       else
-        gpu::Argmax(row, c.vocab, out, st, nullptr, x->PROBB + k * L + r);
+        gpu::Argmax(lrow, c.vocab, out, st, nullptr, x->PROBB + k * L + j);
     }
+    if (!adaptive) {  // rows stay a prefix (ranks by draft count): results are read once at the end
+      std::vector<int> next;
+      for (const int r : act)
+        if (items[order[r]].n > k + 1) next.push_back(r);
+      act = std::move(next);
+      continue;
+    }
+    Check(hipMemcpyAsync(tk.data(), x->TOKB + (k + 1) * L, 4 * A, hipMemcpyDeviceToHost, st), "draft");
+    Check(hipMemcpyAsync(pk.data(), x->PROBB + k * L, 4 * A, hipMemcpyDeviceToHost, st), "draft");
+    Check(hipStreamSynchronize(st), "draft");
+    std::vector<int> next;
+    for (int j = 0; j < A; ++j) {
+      const int r = act[j];
+      tok[k * L + r] = tk[j];
+      prob[k * L + r] = pk[j];
+      cum[r] *= pk[j];
+      ++made_total;
+      if (items[order[r]].n > k + 1 && !(cum[r] < stop_below)) next.push_back(r);
+    }
+    if (budget > 0 && made_total + static_cast<int>(next.size()) > budget) {
+      const int keep = std::max(0, budget - made_total);
+      std::stable_sort(next.begin(), next.end(), [&](int a, int b) { return cum[a] > cum[b]; });
+      next.resize(keep);
+      std::sort(next.begin(), next.end(), [&](int a, int b) { return row[a] < row[b]; });
+    }
+    act = std::move(next);
   }
-  std::array<std::int32_t, kMaxVerify * L> tok{};
-  std::array<float, kMaxVerify * L> prob{};
-  Check(hipMemcpyAsync(tok.data(), x->TOKB, 4 * (steps + 1) * L, hipMemcpyDeviceToHost, st), "draft");
-  Check(hipMemcpyAsync(prob.data(), x->PROBB, 4 * steps * L, hipMemcpyDeviceToHost, st), "draft");
-  Check(hipStreamSynchronize(st), "draft");
+  if (!adaptive) {
+    std::array<std::int32_t, (kMaxVerify + 1) * L> tb{};
+    Check(hipMemcpyAsync(tb.data(), x->TOKB, 4 * (steps + 1) * L, hipMemcpyDeviceToHost, st), "draft");
+    Check(hipMemcpyAsync(prob.data(), x->PROBB, 4 * steps * L, hipMemcpyDeviceToHost, st), "draft");
+    Check(hipStreamSynchronize(st), "draft");
+    std::copy(tb.begin() + L, tb.begin() + (steps + 1) * L, tok.begin());
+  }
   for (int r = 0; r < G; ++r) {
     const DraftItem& it = items[order[r]];
     for (int k = 0; k < it.n; ++k) {
-      it.drafts[k] = tok[(k + 1) * L + r];
+      it.drafts[k] = tok[k * L + r];
       if (it.probs) it.probs[k] = prob[k * L + r];
     }
   }

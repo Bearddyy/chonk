@@ -820,3 +820,24 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - Next candidates: grouped experts at 8 seats (~36 ms/step, near bandwidth: distinct experts); GDP recurrence per
   group (~3 ms/step, 7168 launches per 45 steps: one launch over groups like attention); per-group Argmax/extras
   in DraftBatch.
+
+## Grouped GDP launch, adaptive batched drafts (2026-12-19)
+- Verify logits in page-locked host memory (HostFloats): probe x8 step 98.0 -> 96.0 ms; server unchanged
+  (noise). NEMOCHONK_BATCH_PROF=1 prints DecodeBatch host timing: at 8 seats outside 0.03 ms, begin 0.2-0.6,
+  draft 6-8, verify 93-99, finish 1.5 ms per step: host overhead in the server is small.
+- GDP conv + recurrence: one launch each over all sessions' decode rows (GdpGroups table, blockIdx.y = group;
+  per-block work unchanged, bit-identical). NEMOCHONK_GDP_GROUPS=0 restores per-session launches.
+  Probe x8 A/B: 113.7/113.4 -> 115.0/115.4 tok/s (step 102.2 -> 100.8 ms).
+- MTP depth at 8 seats (probe): MTP 1 118.6, 2 117.5, 3 114.6 tok/s: the 2nd/3rd drafts were mostly made and
+  then dropped (cumulative probability below NEMOCHONK_MTP_CONF 0.45, or the 16-row verify budget).
+  NEMOCHONK_MTP_CONF sweep 0.45-0.9 at x8/x4: flat within noise (111.6-114.9 / 87.3-91.2).
+- DraftBatch(items, stop_below, budget): after each draft step the step's tokens/probabilities are read back
+  (one small sync); a session stops once its cumulative probability is below the threshold, and at most
+  `budget` drafts are made in all (highest cumulative first); continuing rows are compacted (HM row + token
+  D2D copies). Runner passes conf and budget = 16 - rows already taken. Probe BATCH_DRAFT_ALL=1: old behaviour.
+- Probe (stop+budget vs all): x8 115.0 -> 118.7 (draft 8.4 -> 5.6 ms/step), x4 88.8 -> 89.6, x2 65.8 -> 67.1;
+  8/8 identical, BATCH_DRAFT_CHECK 0 of 463 drafts differ from Draft.
+- Server (--sessions 8, 128K, greedy, 256 tokens) 1/2/4/8 seats: 53.5 / 73.6 / 97.4 / 122.2 tok/s
+  (was 53.4 / 72.8 / 96.3 / 118.9); api_test 5/5, cache_test 10/10.
+- Next: verify rows cost ~3.5 ms each at 8 seats (dense GEMV + experts), so more rows per step (32-row budget)
+  only pays when drafts are likely; the single-session Draft could use the same early stop.

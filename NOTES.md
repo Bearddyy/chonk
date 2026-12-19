@@ -670,3 +670,14 @@ User asked to work the open single-stream speed-ups, biggest first. Findings (th
 - Per 256-row block at 900K now: scores 13.5 ms, list build 6.3, digit-0 histogram 5.2, list pass 2 2.6,
   compact 2.1, the rest < 0.1.
 - Server api_test 5/5, cache_test 10/10, 0 WARN/ERROR. Pinned to dist/gufo.
+
+## More single-stream attempts (2026-12-19, all measured, none kept)
+- Act-quant fused into the GEMV (FakeMxfp8 on the lane's 32-group after load; tiled experts at LDS staging),
+  removing ~128 ActQuant launches per round: tokens identical but slower, verify+commit 38.0 -> 39.9 ms,
+  64.8 -> 61.9 tok/s (`build/aq_ab.sh`): every wave re-quantises x, more than the launches cost.
+- Dense TileGemm shapes (`NEMOCHONK_GEMM_CFG` sweep, bench --gemm 4096): 128x256, 256x128 and 4-wave tiles
+  collapse to 5-10 TFLOPS (spills); 128x128 with 2x4 per wave equal; 64x128 better only for gate bf16. The tuned
+  128x128 (RW2 CW4 WT4 WN2) stays. GEMMs run at 20-28 TFLOPS (bf16 weights too: the structure, not dequant).
+- Prefill profile at 16.9K (probe, 1420 tok/s): expert GEMM 28.9%, Q8 GEMM 23.1%, FP8 GEMM 16.0%, GdpRows 5.7%,
+  attention 5.4%, WideStep 3.7%, ActQuant 3.7%. A faster GEMM design (35-40 TFLOPS) would be worth ~15% prefill.
+- llama-swap checked with the e0c8e00 pin: answers, 64 tok/s; unloaded after.

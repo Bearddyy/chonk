@@ -155,18 +155,20 @@ State& Get(ext::TextRunnerState& state) { return dynamic_cast<State&>(state); }
 const State& Get(const ext::TextRunnerState& state) { return dynamic_cast<const State&>(state); }
 
 Effort MapEffort(const gufo::ReasoningOptions& r) {
-  // v15 has no "off": a request without reasoning gets the least.
+  // v15 has only low/high/max and no "off": reasoning off gets the least. A request that names no effort
+  // and "medium" also get low: clients send medium (Hermes) or nothing (pi) by default, and v15 "high"
+  // researches at length before acting. Only an explicit high asks for high.
   if (r.enabled && !*r.enabled) return Effort::kLow;
-  if (!r.effort) return Effort::kHigh;
+  if (!r.effort) return Effort::kLow;
   switch (*r.effort) {
     case gufo::ReasoningEffort::kMinimal:
-    case gufo::ReasoningEffort::kLow: return Effort::kLow;
-    case gufo::ReasoningEffort::kMedium:
+    case gufo::ReasoningEffort::kLow:
+    case gufo::ReasoningEffort::kMedium: return Effort::kLow;
     case gufo::ReasoningEffort::kHigh: return Effort::kHigh;
     case gufo::ReasoningEffort::kXHigh:
     case gufo::ReasoningEffort::kMax: return Effort::kMax;
   }
-  return Effort::kHigh;
+  return Effort::kLow;
 }
 
 std::string ArgumentsJson(const ext::ChatMessage::ToolCall& call) {

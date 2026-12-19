@@ -921,3 +921,11 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - serve_run.sh 1M ctx, concurrency_bench --seats 1 --gen 384, alternating, cooled between runs:
   sessions=1 53.7, 53.7 tok/s; sessions=4 53.9, 52.7 tok/s. Same within run-to-run noise: an idle seat costs
   memory (reserved KV/state), not speed.
+
+### Default effort -> low (2026-12-19, user choice "option 3")
+- Found: pi's models.json entries lack `"reasoning": true`, so pi sends no reasoning_effort (and /thinking is inert);
+  Hermes (~/.hermes/config.yaml agent.reasoning_effort: medium) sends top-level "medium". Old MapEffort gave
+  high for both, so every pi/Hermes NemoChonk run so far was v15 "high" (incl. the pi calculator benchmark).
+- MapEffort now: none/minimal/low/medium -> low, high -> high, xhigh/max -> max. Covers every llama-swap client.
+- build/effort_check.py (greedy, linked-list prompt): none/medium/low identical (378 tokens), high 401 tokens,
+  different text; api_test 5/5. Pinned to dist/gufo.

@@ -374,11 +374,15 @@ __device__ __forceinline__ std::size_t RowBytes(Fmt f, int k) {
 // any, has already been applied (Gemv runs ActQuant first).
 //
 // S > 1 splits each row's groups over S waves of the block (for few, long rows), summed in order through LDS.
-template <Fmt F, int T, int R, int U, int S>
+//
+// P > 1 (S = 1): P waves share each wave's rows, wave p taking tokens [p * T, p * T + T) (the rows' weights come
+// from the cache for all but one): fewer accumulators per wave, the same sums.
+template <Fmt F, int T, int R, int U, int S, int P = 1>
 __device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
+  static_assert(S * P <= 8, "waves per block");
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-  const int sub = wave % S;
-  const int row0 = (bx * (8 / S) + wave / S) * R;
+  const int sub = wave % S;  // waves (row set, part, sub)
+  const int row0 = (bx * (8 / S / P) + wave / (S * P)) * R;
   if constexpr (S == 1) {
     if (row0 >= a.m.n) return;
   }
@@ -387,6 +391,17 @@ __device__ __forceinline__ void GemvBody(const GemvArgs& a, int bx) {
   const bf16* x = a.x;
   std::size_t out_row = 0;
   int tokens = a.tokens;
+  if constexpr (P > 1) {
+    const int t0 = (wave / S % P) * T;
+    tokens = min(T, a.tokens - t0);
+    if constexpr (S == 1) {
+      if (tokens <= 0) return;
+    } else {  // no early return: S > 1 waves meet at a barrier
+      tokens = max(tokens, 0);
+    }
+    x += static_cast<std::size_t>(min(t0, a.tokens - 1)) * a.ldx;
+    out_row = static_cast<std::size_t>(t0);
+  }
   if (a.m.experts) {
     const int slot = blockIdx.y;
     const std::size_t e = static_cast<std::size_t>(a.ids[slot]);
@@ -581,9 +596,9 @@ __global__ __launch_bounds__(256) void GemvTiledExpertGroupKernel(GemvArgs a) {
     if (j < count) Store(a, static_cast<std::size_t>(slot[j]) * a.ldo + row, acc[j]);
 }
 
-template <Fmt F, int T, int R, int U, int S>
+template <Fmt F, int T, int R, int U, int S, int P = 1>
 __global__ __launch_bounds__(256) void GemvKernel(GemvArgs a) {
-  GemvBody<F, T, R, U, S>(a, blockIdx.x);
+  GemvBody<F, T, R, U, S, P>(a, blockIdx.x);
 }
 
 // Two one-token projections of the same x in one launch: blocks [0, nb1) compute a1, the rest a2.
@@ -647,6 +662,33 @@ void GemvRows(const GemvArgs& a, hipStream_t stream) {
   if (g_tune_r) r = g_tune_r;
   if (g_tune_u) u = g_tune_u;
   if (g_tune_s) s = g_tune_s;
+  static const int split = [] {  // NEMOCHONK_GEMV_SPLIT=0: no token split (A/B)
+    const char* e = std::getenv("NEMOCHONK_GEMV_SPLIT");
+    return e ? std::atoi(e) : 2;
+  }();
+  if constexpr (T >= 4) {
+    // Several tokens: two waves per row set, each with half the tokens (GemvBody P = 2; tuned with gemv_bench).
+    if (split == 2 && !a.m.experts && (s == 1 || T >= 8)) {  // split rows at 4 tokens: no gain
+      auto go = [&](auto kern, int rows_per_block) {
+        kern<<<dim3((a.m.n + rows_per_block - 1) / rows_per_block), 256, 0, stream>>>(a);
+      };
+      constexpr int H = T / 2;
+      if (s >= 4) {
+        if (u >= 4) go(GemvKernel<F, H, 2, 4, 4, 2>, 2);
+        else go(GemvKernel<F, H, 2, 1, 4, 2>, 2);
+      } else if (s >= 2) {
+        if (u >= 4) go(GemvKernel<F, H, 2, 4, 2, 2>, 4);
+        else go(GemvKernel<F, H, 2, 1, 2, 2>, 4);
+      } else if (r >= 2) {
+        if (u >= 4) go(GemvKernel<F, H, 2, 4, 1, 2>, 8);
+        else go(GemvKernel<F, H, 2, 1, 1, 2>, 8);
+      } else {
+        if (u >= 4) go(GemvKernel<F, H, 1, 4, 1, 2>, 4);
+        else go(GemvKernel<F, H, 1, 1, 1, 2>, 4);
+      }
+      return;
+    }
+  }
   if (r >= 4) GemvU<F, T, 4>(a, u, s, stream);
   else if (r >= 2) GemvU<F, T, 2>(a, u, s, stream);
   else GemvU<F, T, 1>(a, u, s, stream);

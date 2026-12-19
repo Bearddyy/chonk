@@ -793,3 +793,25 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - Pinned c754ddf for llama-swap (previous binary kept as dist/gufo.d0a71e6). Through llama-swap (--sessions 4):
   4 concurrent 300-token requests 21.5-25.4 tok/s each, 82.9 aggregate incl. prefill (was 75.6).
 - Next: dense multi-token GEMV with x in LDS (verify ~98 ms at 8 seats is mostly dense GEMV + experts).
+
+## Multi-token dense GEMV: token split across waves (2026-12-19)
+- Dense GEMV is the largest cost of a batched step (8 seats: ~47 ms of 106, rocprof build/batch_prof.sh).
+- PMC (build/pmc.sh, rocprofv3 --pmc on gemv_bench --batch 16): the 16-token kernel is not ALU-bound (VALU issue
+  ~1/3 of cycles; the compiler already hoists the weight decode out of the token loop) and x hits L0 (5M misses of
+  103M requests); waves wait on weight loads (~41% of wave cycles in WAIT_CNT_VMVS): each wave's long run of
+  arithmetic between loads leaves too few weight bytes in flight. More loads in flight per wave (U 2/4) or more rows
+  per wave cost registers/occupancy and are slower.
+- Tried and dropped (all bit-identical, all slower for Q8): x staged in LDS per 32-group chunk (+ decode once,
+  + register-prefetch pipeline: 637-800 us vs 513-580); branch-free token loop (T=8 2.8 ms: spills); 4 rows x 4
+  tokens register tile (1.7 ms: spills).
+- Kept: GemvBody P = 2: two waves take the same rows, each half the tokens (second read of the rows' weights
+  hits the cache). Same sums per (row, token), any S. Used for T >= 4 (S > 1 shapes only from 8 tokens).
+  NEMOCHONK_GEMV_SPLIT=0 turns it off.
+- gemv_bench --batch 16 (16 rows in one call, us; same = equal bit for bit to 1-token calls, all formats):
+  18432x3072 q8 572 -> 438-468, fp8 725 -> 463-491, bf16 733 -> 549-556, fp4 616 -> 412-457;
+  3072x4096 (S = 4) q8 144 -> 127, fp8 210 -> 181, bf16 155 -> 135, fp4 197 -> 163.
+- Probe (8 short prompts, MTP 3, 128 tokens): x2 65.3 -> 66.7, x4 85.0 -> 89.4, x8 101.3 -> 113.2 tok/s
+  (x8 verify 98.0 -> 86.6 ms/step); 8/8 identical to serial. Single session (regress1): tokens identical,
+  68.6 -> 70.4 tok/s (verify rows use the split too).
+- Server (--sessions 8, 128K, greedy, 256 tokens), 1/2/4/8 seats: 53.4 / 72.8 / 96.3 / 118.9 tok/s aggregate
+  (was 52.9 / 71.7 / 90.8 / 103.7). api_test 5/5, cache_test 10/10.

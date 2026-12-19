@@ -390,11 +390,26 @@ int main(int argc, char** argv) {
                   which ? "e2" : "e1", same ? "identical" : "DIFFER", t1, t2, bytes / t2 / 1e3);
       for (void* p : {dw, ds, static_cast<void*>(dx), static_cast<void*>(o1), static_cast<void*>(o2)}) hipFree(p);
     }
-    {
-      const int n = 18432, k = 3072;
-      std::vector<std::uint8_t> hw(static_cast<std::size_t>(n) * k), hs(static_cast<std::size_t>(n) * (k / 32) * 2);
-      for (auto& b : hw) b = static_cast<std::uint8_t>(byte(rng));
-      for (std::size_t i = 0; i < hs.size(); i += 2) hs[i] = 0, hs[i + 1] = 0x20;
+    for (const int shape : {0, 1})
+    for (const Fmt fmt : {Fmt::kQ8, Fmt::kFp8, Fmt::kBf16, Fmt::kFp4}) {
+      // Dense matrices in each format (qkvz-shaped 18432 x 3072; wo-shaped 3072 x 4096, split rows): R rows as
+      // 1-token calls vs calls of 4/8/16 (exact compare).
+      const int n = shape ? 3072 : 18432, k = shape ? 4096 : 3072;
+      const std::size_t rb = fmt == Fmt::kBf16 ? 2ul * k : fmt == Fmt::kFp4 ? k / 2 : k;
+      const std::size_t sb = fmt == Fmt::kQ8 ? 2ul * (k / 32) : fmt == Fmt::kBf16 ? 0 : k / 32;
+      std::vector<std::uint8_t> hw(static_cast<std::size_t>(n) * rb), hs(std::max<std::size_t>(1, n * sb));
+      std::normal_distribution<float> wd(0.0f, 0.05f);
+      if (fmt == Fmt::kBf16) {
+        for (std::size_t i = 0; i < hw.size(); i += 2) {
+          const std::uint16_t v = Bf16(wd(rng));
+          hw[i] = v & 0xFF, hw[i + 1] = v >> 8;
+        }
+      } else {
+        for (auto& b : hw) b = static_cast<std::uint8_t>(byte(rng));
+        if (fmt == Fmt::kFp8) for (auto& b : hw) if ((b & 0x7F) == 0x7F) b &= 0xFE;  // no NaN
+      }
+      if (fmt == Fmt::kQ8) for (std::size_t i = 0; i < hs.size(); i += 2) hs[i] = 0, hs[i + 1] = 0x20;
+      else for (auto& b : hs) b = static_cast<std::uint8_t>(118 + byte(rng) % 8);
       void *dw, *ds;
       Check(hipMalloc(&dw, hw.size()), "malloc");
       Check(hipMalloc(&ds, hs.size()), "malloc");
@@ -410,7 +425,7 @@ int main(int argc, char** argv) {
       Check(hipMalloc(&o1, 4ul * R * n), "malloc");
       Check(hipMalloc(&o2, 4ul * R * n), "malloc");
       gpu::GemvArgs g;
-      g.m.fmt = Fmt::kQ8;
+      g.m.fmt = fmt;
       g.m.n = n;
       g.m.k = k;
       g.m.w = dw;
@@ -429,18 +444,24 @@ int main(int argc, char** argv) {
           c.x = dx + static_cast<std::size_t>(r) * k;
           c.out = out + static_cast<std::size_t>(r) * n;
           c.tokens = std::min(chunk, R - r);
+          static const bool ldx0 = std::getenv("BATCH_LDX0") != nullptr;  // every token reads row 0 (x cached)
+          if (ldx0) c.ldx = 0;
           gpu::Gemv(c, st);
         }
       };
       run(1, o1);
-      run(16, o2);
-      Check(hipStreamSynchronize(st), "sync");
       std::vector<float> a(static_cast<std::size_t>(R) * n), b(a.size());
       Check(hipMemcpy(a.data(), o1, a.size() * 4, hipMemcpyDeviceToHost), "copy");
-      Check(hipMemcpy(b.data(), o2, b.size() * 4, hipMemcpyDeviceToHost), "copy");
-      const bool same = !std::memcmp(a.data(), b.data(), a.size() * 4);
-      std::printf("dense qkvz q8: 16-row %s 1-row;", same ? "identical to" : "DIFFERS from");
-      for (int chunk : {1, 4, 8, 16}) std::printf("  by %d %8.1f us", chunk, timeit([&] { run(chunk, o2); }));
+      static const char* names[] = {"bf16", "q8", "fp8", "fp4"};
+      std::printf("dense %5dx%d %-4s:", n, k, names[static_cast<int>(fmt)]);
+      for (int chunk : {4, 8, 16}) {
+        run(chunk, o2);
+        Check(hipStreamSynchronize(st), "sync");
+        Check(hipMemcpy(b.data(), o2, b.size() * 4, hipMemcpyDeviceToHost), "copy");
+        std::printf(" %d-row %s", chunk, std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "same");
+      }
+      std::printf(";");
+      for (int chunk : {1, 4, 8, 16}) std::printf("  by %d %7.1f us", chunk, timeit([&] { run(chunk, o2); }));
       std::printf("\n");
       for (void* p : {dw, ds, static_cast<void*>(dx), static_cast<void*>(o1), static_cast<void*>(o2)}) hipFree(p);
     }

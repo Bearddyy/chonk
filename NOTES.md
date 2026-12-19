@@ -916,3 +916,8 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   redesign would not pay. Likely the WMMA rate itself: ~256 bf16 FLOP/clk/CU on RDNA 3.5 gives ~30 TFLOPS at
   2.9 GHz, so the dense GEMMs (27-29 TFLOPS) are near peak; the experts (16-18) are the remaining GEMM gap
   (short k = 768 for e1, items of <= 64 rows). Reverted.
+
+### --sessions 1 vs 4 with one active request (2026-12-19)
+- serve_run.sh 1M ctx, concurrency_bench --seats 1 --gen 384, alternating, cooled between runs:
+  sessions=1 53.7, 53.7 tok/s; sessions=4 53.9, 52.7 tok/s. Same within run-to-run noise: an idle seat costs
+  memory (reserved KV/state), not speed.

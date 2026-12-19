@@ -14,4 +14,4 @@
       -v /home/dan/repos/chonk/dist:/dist:ro
       -v /home/dan/repos/chonk/weights:/weights:ro
       docker.io/nixos/nix:latest
-      /dist/gufo serve llm -m /weights -i 0.0.0.0 -p 8080 -c 1048576 -j 1
+      /dist/gufo serve llm -m /weights -i 0.0.0.0 -p 8080 -c 1048576 -j 1 --sessions 4

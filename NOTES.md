@@ -733,4 +733,8 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   matrices with fewer rows than 3072 are rank-deficiency artifacts.)
 - Bound: bytes over the bus per step >= H(weights | on-chip state); on-chip state <= ~32 MB vs 5.5 GB read per
   step, so lossless schemes save at most the ~3-4% entropy gap + ~0.6%, wherever the decoder runs.
+- llama-swap (2026-12-19, user asked): general-nemochonk-nano now runs `--sessions 4` (1M context each; config
+  backup ~/repos/llama-swap/config.yaml.bak-pre-sessions; uncensored entry unchanged). Pinned d0a71e6. 4
+  concurrent 300-token requests through llama-swap: ~20 tok/s each, 75.6 tok/s aggregate incl. prefill; host
+  memory used 94 GB of 124 while loaded (30 GB available).
 

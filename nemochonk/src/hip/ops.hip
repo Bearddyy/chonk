@@ -71,22 +71,28 @@ __device__ __forceinline__ float Pow2Ceil(float s) {
 }
 
 // Mistral's dynamic MXFP8 of one 32-group, in place (wide_residual._rms_norm_store).
-__device__ __forceinline__ void FakeMxfp8(float* v) {
-  float amax = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(v[i]));
+// MXFP8 group scale from the group's absolute maximum: x -> RoundBf(RoundE4m3(clamp(x * inv)) * scale).
+__device__ __forceinline__ void Mxfp8Scale(float amax, float& inv, float& scale) {
   const std::uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
   const std::uint32_t exponent = (bits >> 23) & 0xFFu, mantissa = bits & 0x7FFFFFu;
   const std::uint32_t round_up = (mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u));
   std::uint32_t e8m0 = exponent + round_up;
   if (e8m0 > 254u) e8m0 = 254u;
-  const float inv = e8m0 == 0u ? 0.0f : __uint_as_float((254u - e8m0) << 23);
-  const float scale = __uint_as_float(e8m0 << 23);
+  inv = e8m0 == 0u ? 0.0f : __uint_as_float((254u - e8m0) << 23);
+  scale = __uint_as_float(e8m0 << 23);
+}
+__device__ __forceinline__ float Mxfp8Value(float x, float inv, float scale) {
+  return RoundBf(RoundE4m3(fminf(fmaxf(x * inv, -448.0f), 448.0f)) * scale);
+}
+
+__device__ __forceinline__ void FakeMxfp8(float* v) {
+  float amax = 0.0f;
 #pragma unroll
-  for (int i = 0; i < 32; ++i) {
-    const float q = RoundE4m3(fminf(fmaxf(v[i] * inv, -448.0f), 448.0f));
-    v[i] = RoundBf(q * scale);
-  }
+  for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(v[i]));
+  float inv, scale;
+  Mxfp8Scale(amax, inv, scale);
+#pragma unroll
+  for (int i = 0; i < 32; ++i) v[i] = Mxfp8Value(v[i], inv, scale);
 }
 
 // FakeMxfp8 of one element whose 32-group is spread one element per lane over a whole wave.
@@ -210,7 +216,8 @@ __device__ __forceinline__ void Store(const GemvArgs& a, std::size_t index, floa
       static_cast<bf16*>(a.out)[index] = ToBf(r * r);
       return;
     }
-    case Epi::kRelu2Expert: {
+    case Epi::kRelu2Expert:
+    case Epi::kRelu2ExpertQ: {  // (Q is refused for GEMV)
       const float c = RoundBf(16.0f * tanhf(RoundBf(v) / 16.0f));
       const float r = fmaxf(c, 0.0f);
       static_cast<bf16*>(a.out)[index] = ToBf(r * r);
@@ -777,7 +784,8 @@ __device__ __forceinline__ void StoreOut(Epi epi, void* out, std::size_t index, 
       static_cast<bf16*>(out)[index] = ToBf(r * r);
       return;
     }
-    case Epi::kRelu2Expert: {
+    case Epi::kRelu2Expert:
+    case Epi::kRelu2ExpertQ: {  // (Q: only TileGemmKernel, which quantises before storing)
       const float c = RoundBf(16.0f * tanhf(RoundBf(v) / 16.0f));
       const float r = fmaxf(c, 0.0f);
       static_cast<bf16*>(out)[index] = ToBf(r * r);
@@ -1165,6 +1173,40 @@ __global__ __launch_bounds__(RW * CW * 32) void TileGemmKernel(GemmArgs a) {
           }
         }
       }
+    }
+  }
+  if constexpr (Expert && WN == 2) {
+    if (a.epi == Epi::kRelu2ExpertQ) {
+      // A wave's 32 columns are one quantisation group of each row: lanes 0-15 hold rows 2l, lanes 16-31 rows
+      // 2l + 1, columns sl and 16 + sl; the group maximum is a max over the 16-lane half.
+#pragma unroll
+      for (int i = 0; i < WT; ++i) {
+        if (i >= live) break;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+          float y[WN], m = 0.0f;
+#pragma unroll
+          for (int j = 0; j < WN; ++j) {
+            const float c = RoundBf(16.0f * tanhf(RoundBf(acc[i][j][l]) / 16.0f));
+            const float r = fmaxf(c, 0.0f);
+            y[j] = RoundBf(r * r);
+            m = fmaxf(m, fabsf(y[j]));
+          }
+#pragma unroll
+          for (int o = 1; o < 16; o <<= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+          float inv, scale;
+          Mxfp8Scale(m, inv, scale);
+          const int r = rbase + i * 16 + 2 * l + (lane >> 4);
+          if (r >= rows) continue;
+          const std::size_t out_row = static_cast<std::size_t>(a.order[base + r]);
+#pragma unroll
+          for (int j = 0; j < WN; ++j) {
+            const int c = c0 + wc * WN * 16 + j * 16 + sl;
+            if (c < n) static_cast<bf16*>(a.out)[out_row * a.ldo + c] = ToBf(Mxfp8Value(y[j], inv, scale));
+          }
+        }
+      }
+      return;
     }
   }
 #pragma unroll
@@ -2770,6 +2812,7 @@ __global__ __launch_bounds__(1024) void ArgmaxKernel(const float* x, int n, std:
 
 void Gemv(const GemvArgs& in, hipStream_t stream) {
   if (in.m.k % 32 != 0) throw std::invalid_argument("Gemv: k must be a multiple of 32");
+  if (in.epi == Epi::kRelu2ExpertQ) throw std::invalid_argument("Gemv: kRelu2ExpertQ is for Gemm");
   if (!in.m.experts && in.tokens > kGemvMaxTokens) throw std::invalid_argument("Gemv: too many tokens");
   if (in.row_ids && (in.m.experts || in.tokens != 1 || in.act_quant))
     throw std::invalid_argument("Gemv: row_ids need one dense token");
@@ -2869,6 +2912,7 @@ static void GemmCheck(const GemmArgs& a) {
 
 void GemmReference(const GemmArgs& a, hipStream_t stream) {
   GemmCheck(a);
+  if (a.epi == Epi::kRelu2ExpertQ) throw std::invalid_argument("GemmReference: kRelu2ExpertQ");
   switch (a.m.fmt) {
     case Fmt::kBf16: GemmFmt<Fmt::kBf16>(a, stream); break;
     case Fmt::kQ8: GemmFmt<Fmt::kQ8>(a, stream); break;
@@ -2882,6 +2926,8 @@ void Gemm(const GemmArgs& a, hipStream_t stream) {
   static const bool use_ref = std::getenv("NEMOCHONK_GEMM_REF") != nullptr;  // A/B against the first version
   if (use_ref) return GemmReference(a, stream);
   GemmCheck(a);
+  if (a.epi == Epi::kRelu2ExpertQ && (!a.m.experts || a.m.n % 32 != 0 || a.m.k % 64 != 0))
+    throw std::invalid_argument("Gemm: kRelu2ExpertQ needs the tiled expert path");
   switch (a.m.fmt) {
     case Fmt::kBf16: TileGemmFmt<Fmt::kBf16>(a, stream); break;
     case Fmt::kQ8: TileGemmFmt<Fmt::kQ8>(a, stream); break;

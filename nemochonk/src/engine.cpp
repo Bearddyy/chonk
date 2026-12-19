@@ -1477,9 +1477,15 @@ struct PassOps {
       q.work_count = x->NWORK;
       q.max_work = gpu::MaxExpertWork(slots, c.n_experts);
       q.x_div = c.top_k;
-      q.epi = gpu::Epi::kRelu2Expert;
+      // NEMOCHONK_FUSE_AQ=0: the e2 input's activation quant as a separate pass (A/B; same values).
+      static const bool fuse_aq = [] {
+        const char* e = std::getenv("NEMOCHONK_FUSE_AQ");
+        return !e || std::atoi(e) != 0;
+      }();
+      const bool fused = fuse_aq && c.expert_hidden % 32 == 0 && c.latent % 64 == 0;
+      q.epi = fused ? gpu::Epi::kRelu2ExpertQ : gpu::Epi::kRelu2Expert;
       gpu::Gemm(q, st);
-      gpu::ActQuant(x->EH, c.expert_hidden, slots, c.expert_hidden, x->EH, c.expert_hidden, st);
+      if (!fused) gpu::ActQuant(x->EH, c.expert_hidden, slots, c.expert_hidden, x->EH, c.expert_hidden, st);
       q.m = w.e2;
       q.x = x->EH;
       q.ldx = c.expert_hidden;

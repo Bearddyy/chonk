@@ -36,6 +36,9 @@ enum class Epi : std::uint8_t {
   kF32,         // out = acc (f32)
   kRelu2Dense,  // out = bf16(relu(16 tanh(bf16(acc)/16))^2)  (f32 inside)
   kRelu2Expert, // c = bf16(16 tanh(bf16(acc)/16)); out = bf16(relu(c)^2)
+  // kRelu2Expert, then ActQuant of each 32-column group (prefill expert GEMM only: Gemm with experts, n % 32 == 0
+  // and k % 64 == 0); the same values as kRelu2Expert followed by ActQuant in place.
+  kRelu2ExpertQ,
 };
 
 struct ExpertWork {

@@ -891,3 +891,18 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   --gemm 4096 e1 14.5-15.3 -> 14.8 ms, e2 16.7-16.8 -> 16.3-16.7 (noise), and e1 not bit-identical to the
   64-row path (rel vs reference 6.99e-7 -> 6.11e-7). Dropped: the second read of an expert's weights is cached.
   Expert GEMMs run at 15-18 TFLOPS vs 23-28 dense (bench --gemm 4096): the gap is not weight traffic.
+
+## Prefill: activation quant fused into the expert e1 epilogue (2026-12-19)
+- ActQuant was 3.6% of prefill; most of it the in-place MXFP8 fake-quant of the expert hidden activations (slots x
+  4096 bf16 read + written per MoE layer per pass) between e1 and e2.
+- Epi::kRelu2ExpertQ (TileGemmKernel experts only): a wave's 32 columns are one quant group per row (lanes 0-15
+  row 2l, 16-31 row 2l+1, columns sl / 16+sl), group max over the 16-lane half, then the same Mxfp8Scale /
+  Mxfp8Value as FakeMxfp8 (refactored, shared). NEMOCHONK_FUSE_AQ=0 = separate pass.
+- build/aq2_ab.sh (2 x interleaved): final-position logits md5 identical (16K and 65K), tokens identical;
+  hay16k prefill 1442/1454 -> 1539/1518 tok/s, hay65k 1370/1400 -> 1437/1458.
+- Decode unaffected: batch x4 0 mismatches 93.4 tok/s, regress1 identical; server 1/4 seats 53.6/102.2, api 5/5,
+  cache 10/10.
+- Also tried this session (dropped): 128-row expert tiles (no gain). GEMM PMC (build/pmc_gemm.sh): dense Q8 waits
+  to issue 44% of wave cycles; per 4 groups the Q8 loop has 64 WMMA vs ~725 other VALU (partial zeroing + scale
+  fmaf + dequant), bf16 only ~106, yet bf16 runs no faster (20-28 TFLOPS): ~1.5 ds_load_b128 per WMMA suggests LDS
+  bandwidth; a design with B fragments straight from global/registers is the next GEMM idea (untested).

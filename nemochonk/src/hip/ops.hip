@@ -1433,6 +1433,40 @@ __global__ void GdpConvKernel(const bf16* proj, int ldp, int T, int C, const flo
   state[2 * C + c] = ToBf(s2);
 }
 
+// Prompt passes (no history): the conv is a 4-tap causal filter, so token chunks run in parallel (grid.y); each
+// thread starts its window from the 3 inputs before its chunk (or the old state) and sums exactly as
+// GdpConvKernel does. The new state (the last 3 inputs) is written by GdpConvStateKernel afterwards.
+constexpr int kGdpConvChunk = 32;
+__global__ void GdpConvChunkKernel(const bf16* proj, int ldp, int T, int C, const float* cw, const bf16* state,
+                                   bf16* y) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  const int t0 = blockIdx.y * kGdpConvChunk, t1 = min(T, t0 + kGdpConvChunk);
+  auto in = [&](int t) {
+    return t < 0 ? Bf(state[(3 + t) * C + c]) : Bf(proj[static_cast<std::size_t>(t) * ldp + c]);
+  };
+  float s0 = in(t0 - 3), s1 = in(t0 - 2), s2 = in(t0 - 1);
+  const float w0 = cw[c * 4], w1 = cw[c * 4 + 1], w2 = cw[c * 4 + 2], w3 = cw[c * 4 + 3];
+  for (int t = t0; t < t1; ++t) {
+    const float x = Bf(proj[static_cast<std::size_t>(t) * ldp + c]);
+    float v = 0.0f;
+    v += s0 * w0;
+    v += s1 * w1;
+    v += s2 * w2;
+    v += x * w3;
+    y[static_cast<std::size_t>(t) * C + c] = ToBf(v / (1.0f + expf(-v)));
+    s0 = s1;
+    s1 = s2;
+    s2 = x;
+  }
+}
+
+__global__ void GdpConvStateKernel(const bf16* proj, int ldp, int T, int C, bf16* state) {  // T >= 3
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  for (int j = 0; j < 3; ++j) state[j * C + c] = proj[static_cast<std::size_t>(T - 3 + j) * ldp + c];
+}
+
 // One block (256 threads) per head. Thread t owns state row t/4, columns (t%4)*32..+32.
 template <int K, int V, int U, bool G>
 __global__ __launch_bounds__(256) void GdpRecurrenceKernel(GdpArgs a, GdpGroups gg) {
@@ -2917,6 +2951,17 @@ void RmsNormRows(const bf16* x, int ldx, const std::int32_t* ids, int T, int D, 
 
 void GdpConv(const bf16* proj, int ldp, int T, int C, const float* cw, bf16* conv_state, bf16* y, hipStream_t stream,
              bf16* hist) {
+  static const bool chunked = [] {  // NEMOCHONK_GDP_CONV_CHUNK=0: one thread walks all T tokens (A/B)
+    const char* e = std::getenv("NEMOCHONK_GDP_CONV_CHUNK");
+    return !e || std::atoi(e) != 0;
+  }();
+  if (chunked && !hist && T >= 2 * kGdpConvChunk) {
+    const dim3 grid((C + 255) / 256, (T + kGdpConvChunk - 1) / kGdpConvChunk);
+    GdpConvChunkKernel<<<grid, 256, 0, stream>>>(proj, ldp, T, C, cw, conv_state, y);
+    GdpConvStateKernel<<<(C + 255) / 256, 256, 0, stream>>>(proj, ldp, T, C, conv_state);
+    LAUNCH_CHECK("GdpConv");
+    return;
+  }
   GdpConvKernel<false><<<(C + 255) / 256, 256, 0, stream>>>(proj, ldp, T, C, cw, conv_state, y, hist, GdpGroups{});
   LAUNCH_CHECK("GdpConv");
 }

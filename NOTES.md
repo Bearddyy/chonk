@@ -876,3 +876,14 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   (build/pmc_idx.sh). Tried a persistent grid (blocks loop over key tiles, NEMOCHONK_IDX_PERSIST blocks/CU):
   2/4/8/16 per CU 1442/1067/505/438 us vs 400-414 one block per tile. Dropped (reverted): the many short blocks
   are what keep bytes in flight. Short bench bursts vary (per call 0.50-0.72 ms between runs).
+
+## Prefill: token-parallel GDP conv (2026-12-19)
+- rocprof 65K prefill (build/prof_prefill.sh FILE=hay65k CTX=80000, kernel time 51.1 s): FP4 expert GEMM 28.1%,
+  Q8 GEMM 22.6%, FP8 GEMM 15.0%, AttnWmma 5.7%, GdpRows 5.6%, WideStep 3.6%, ActQuant 3.5%, GdpConv 2.8%
+  (2.5 ms/call: one thread per channel walked all 8192 tokens), IdxPass kScores 2.2%, GdpPrep 2.1%.
+  (The uncensored llama-swap model may have reloaded during this run: shares are indicative.)
+- GdpConvChunkKernel: prompt passes (no history, T >= 64) run 32-token chunks in parallel, each window seeded
+  from the 3 inputs before it (or the old state), same sums; GdpConvStateKernel writes the new state after.
+  NEMOCHONK_GDP_CONV_CHUNK=0 = old kernel.
+- build/conv_ab.sh (2 x interleaved, tokens identical in all 8 runs): hay65k prefill 1326/1329 -> 1397/1376
+  tok/s; hay16k 1441/1444 -> 1441/1428 (no change: not understood yet).

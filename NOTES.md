@@ -910,3 +910,9 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   unchanged) and prefill within noise. The per-token cost is the dependent 32-fma dot chains (q per update, o)
   with ~2 waves per SIMD, not memory latency. Shorter chains would change the fp32 summation order (decode and
   verify kernels too): not bit-identical to earlier builds, so not done. Reverted.
+- GEMM speed-of-light test (temporary GEMM_SOL switch: each wave reused its h = 0 weight fragments for h = 1,
+  a third fewer LDS fragment reads, wrong results): bench --gemm 4096 unchanged (qkvz q8 16.6-16.9 ms, dense w1
+  fp8 10.7-10.8, dsa qkv 4.0-4.1, expert e1 14.5-15.9). LDS bandwidth is not the limit, so a B-from-registers
+  redesign would not pay. Likely the WMMA rate itself: ~256 bf16 FLOP/clk/CU on RDNA 3.5 gives ~30 TFLOPS at
+  2.9 GHz, so the dense GEMMs (27-29 TFLOPS) are near peak; the experts (16-18) are the remaining GEMM gap
+  (short k = 768 for e1, items of <= 64 rows). Reverted.

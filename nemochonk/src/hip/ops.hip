@@ -2330,6 +2330,76 @@ __global__ __launch_bounds__(256) void IdxCompactKernel(IdxArgs a) {
   }
 }
 
+// IdxCompactKernel for few rows (decode, verify: one block would walk the words alone). Each thread owns a
+// contiguous run of mask words; two block scans (ties before it, then selected keys before it) place its picks,
+// so the indices and their order are those of a serial walk over the words.
+constexpr int kIdxCompactThreads = 1024;
+__device__ __forceinline__ std::uint32_t CompactExclScan(std::uint32_t v, std::uint32_t* wsum /*[33]*/) {
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  std::uint32_t inc = v;
+  for (int o = 1; o < 32; o <<= 1) {
+    const std::uint32_t u = __shfl_up(inc, o, 32);
+    if (lane >= o) inc += u;
+  }
+  if (lane == 31) wsum[wave] = inc;
+  __syncthreads();
+  if (wave == 0) {
+    const std::uint32_t w = lane < kIdxCompactThreads / 32 ? wsum[lane] : 0u;
+    std::uint32_t wi = w;
+    for (int o = 1; o < 32; o <<= 1) {
+      const std::uint32_t u = __shfl_up(wi, o, 32);
+      if (lane >= o) wi += u;
+    }
+    if (lane < kIdxCompactThreads / 32) wsum[lane] = wi - w;
+  }
+  __syncthreads();
+  const std::uint32_t r = wsum[wave] + inc - v;
+  __syncthreads();  // wsum is reused by the next scan
+  return r;
+}
+
+__global__ __launch_bounds__(kIdxCompactThreads) void IdxCompactFewKernel(IdxArgs a) {
+  __shared__ std::uint32_t wsum[33];
+  const int t = blockIdx.x;
+  const int ctx = a.pos0 + t + 1;
+  if (ctx <= a.topk) return;
+  const int words = (ctx + 31) / 32;
+  std::uint32_t* above = a.above + static_cast<std::size_t>(t) * a.words;
+  std::uint32_t* ties = a.ties + static_cast<std::size_t>(t) * a.words;
+  std::int32_t* sel = a.sel + static_cast<std::size_t>(t) * a.topk;
+  const std::uint32_t need = a.need[t];
+  if (a.list_count && threadIdx.x == 0) a.list_count[t] = 0;
+  if (a.list2_count && threadIdx.x == 0) a.list2_count[t] = 0;
+  const int per = (words + kIdxCompactThreads - 1) / kIdxCompactThreads;
+  const int w0 = min(words, static_cast<int>(threadIdx.x) * per), w1 = min(words, w0 + per);
+  std::uint32_t nt = 0, na = 0;
+  for (int w = w0; w < w1; ++w) nt += __popc(ties[w]), na += __popc(above[w]);
+  const std::uint32_t tb = CompactExclScan(nt, wsum);  // ties in earlier words
+  const std::uint32_t take = tb >= need ? 0u : min(need - tb, nt);
+  std::uint32_t pos = CompactExclScan(na + take, wsum);  // picks in earlier words
+  std::uint32_t left = take;
+  for (int w = w0; w < w1; ++w) {
+    const std::uint32_t ab = above[w];
+    std::uint32_t ti = ties[w], tw = 0;
+    above[w] = 0;
+    ties[w] = 0;
+    for (; left && ti; --left) {  // the lowest ties first
+      const std::uint32_t low = ti & (~ti + 1u);
+      tw |= low;
+      ti ^= low;
+    }
+    for (std::uint32_t m = ab | tw; m && pos < static_cast<std::uint32_t>(a.topk); m &= m - 1)
+      sel[pos++] = w * 32 + __ffs(m) - 1;
+  }
+}
+
+// Few rows: IdxCompactFewKernel (one 1024-thread scan; 524K, 1 row: 92 -> 35 us). Many rows: the coalesced
+// 256-thread walk (the GPU is full there, and the few-row kernel's per-thread word runs read uncoalesced).
+static void IdxCompact(const IdxArgs& a, int T, hipStream_t stream) {
+  if (T <= 16) IdxCompactFewKernel<<<T, kIdxCompactThreads, 0, stream>>>(a);
+  else IdxCompactKernel<<<T, 256, 0, stream>>>(a);
+}
+
 // Row t's session: its caches and position (AttnRowsArgs::groups).
 struct AttnRowSrc {
   const std::uint8_t* kc;
@@ -3006,7 +3076,7 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
       IdxListPassKernel<3><<<lg, 256, 0, stream>>>(b);
       IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 3);
       IdxListPassKernel<4><<<lg, 256, 0, stream>>>(b);
-      IdxCompactKernel<<<b.T, 256, 0, stream>>>(b);
+      IdxCompact(b, b.T, stream);
       return;
     }
     IdxPass<IdxMode::kScores>(g, b, stream);
@@ -3019,7 +3089,7 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
     IdxScorePassKernel<3><<<sg, 256, 0, stream>>>(b);
     IdxSelectKernel<<<sb, 256, 0, stream>>>(b, 3);
     IdxScorePassKernel<4><<<sg, 256, 0, stream>>>(b);
-    IdxCompactKernel<<<b.T, 256, 0, stream>>>(b);
+    IdxCompact(b, b.T, stream);
   };
   if (a.stored && a.T <= std::min(stored_max, kIdxStoredRows)) {
     stored_pass(a);
@@ -3055,7 +3125,7 @@ void IndexerTopK(const IdxArgs& a, hipStream_t stream) {
   IdxPass<IdxMode::kHist3>(grid, a, stream);
   IdxSelectKernel<<<sel_blocks, 256, 0, stream>>>(a, 3);
   IdxPass<IdxMode::kEmit>(grid, a, stream);
-  IdxCompactKernel<<<a.T, 256, 0, stream>>>(a);
+  IdxCompact(a, a.T, stream);
   LAUNCH_CHECK("IndexerTopK");
 }
 

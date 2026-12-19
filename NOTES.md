@@ -861,3 +861,14 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   3072x4096 q8 11 rows 103 -> 98.
 - Probe: x8 118.7 -> 120.9 / 119.9, x4 89.6 -> 93.6 tok/s; 8/8 identical; regress1 identical.
 - Server 1/2/4/8 seats: 53.4 / 74.8 / 102.9 / 122.6 tok/s (was 53.5 / 73.6 / 97.4 / 122.2); api 5/5, cache 10/10.
+
+## Indexer compaction for decode rows (2026-12-19)
+- At 524K, 1 row, one DSA layer (build/idx_dec.sh 1 524000): score pass ~422 us, IdxCompactKernel 92 us (one
+  256-thread block per row walking 16K mask words in 64 serial chunks: one CU busy), radix passes ~37 us.
+- IdxCompactFewKernel (T <= 16): 1024 threads, each a contiguous run of words; two block scans (ties before,
+  picks before) give the same indices in the same order. 1 row 92 -> 35 us, 4 rows 94.5 -> 40.8 us; per call
+  0.54 -> 0.50 ms (1 row), 0.65 -> 0.60 ms (4 rows); picks 0 below the scalar threshold, 0 unsorted.
+- For many rows (prefill) the few-row kernel was slower (2048x900K 224 -> 245 ms: uncoalesced word runs with the
+  GPU already full), so T > 16 keeps the old kernel: idx_bench 226.0 / 157.2 / 38.2 ms, 0 selections differ.
+- 70K haystack decode (build/deep_ident.sh): tokens identical to probe_old, 56.8 tok/s (probe_old 54.7; not a
+  clean A/B). 524K end-to-end not rerun yet (expected ~1 ms per round from ~18 DSA layers).

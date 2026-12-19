@@ -946,3 +946,6 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   11.7 GB. Under load 0 errors: 1 seat 53.5 tok/s; 7 seats 118.2 aggregate (18-23 each); 7 x 32K prompts at once
   144.6 s wall incl. prefill, decode 20-27 per seat; api 5/5, cache 10/10. Peak GTT used 107.8 GB of 112.6,
   min host MemAvailable 7.7 GB. Works, thin margin; deep (500K+) prompts on many seats and vision not tested.
+- llama-swap general-nemochonk-nano now `--sessions 6` (1M each) plus `-e HSA_COREDUMP_PATTERN=/dev/null`
+  (backup config.yaml.bak.20261219-nemochonk6). Through llama-swap: load 94.9 GB used, host available 26.3 GB;
+  1 seat 53.5 tok/s, 6 seats 112.5 aggregate (20-25 each), 0 errors.

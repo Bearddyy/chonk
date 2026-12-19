@@ -155,7 +155,8 @@ int main(int argc, char** argv) {
       }();
       struct Lane {
         std::unique_ptr<Session> s;
-        std::vector<float> logits, vl;
+        std::vector<float> logits;
+        nemochonk::HostFloats vl;
         std::vector<std::int32_t> out;
         std::int32_t cand[Engine::kMaxVerify];
         int m = 0, n = 0;
@@ -327,7 +328,7 @@ int main(int argc, char** argv) {
     }
     std::size_t rounds = 0, drafted = 0, accepted_total = 0;
     double t_draft = 0, t_verify = 0;
-    std::vector<float> vl;
+    HostFloats vl;  // page-locked, as the runner's
     gufo::speculative::PromptLookup<std::int32_t> pl;
     std::vector<std::int32_t> hist = tokens;
     pl.BeginRequest();

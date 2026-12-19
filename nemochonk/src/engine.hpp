@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config.hpp"
@@ -95,6 +96,43 @@ struct BlockDump {
   std::vector<std::uint16_t> mixer_out;  // [T][dim] bf16
   std::vector<std::uint16_t> streams;    // [T][streams][dim]
   std::vector<std::int32_t> moe_ids;     // [T][topk]
+};
+
+// Page-locked host floats (the verify logits): device copies land directly, where pageable memory is staged through
+// a bounce buffer in chunks (~0.5 ms per verified session at 8 seats). Contents are not kept across a growing resize.
+class HostFloats {
+ public:
+  HostFloats() = default;
+  HostFloats(const HostFloats&) = delete;
+  HostFloats& operator=(const HostFloats&) = delete;
+  HostFloats(HostFloats&& o) noexcept : p_(o.p_), cap_(o.cap_), size_(o.size_) { o.p_ = nullptr, o.cap_ = o.size_ = 0; }
+  HostFloats& operator=(HostFloats&& o) noexcept {
+    std::swap(p_, o.p_), std::swap(cap_, o.cap_), std::swap(size_, o.size_);
+    return *this;
+  }
+  ~HostFloats() {
+    if (p_) (void)hipHostFree(p_);
+  }
+  void resize(std::size_t n) {
+    if (n > cap_) {
+      if (p_) (void)hipHostFree(p_);
+      p_ = nullptr, cap_ = 0;
+      void* q = nullptr;
+      if (hipHostMalloc(&q, n * sizeof(float), hipHostMallocDefault) != hipSuccess)
+        throw std::runtime_error("nemochonk: pinned host allocation failed");
+      p_ = static_cast<float*>(q), cap_ = n;
+    }
+    size_ = n;
+  }
+  [[nodiscard]] float* data() { return p_; }
+  [[nodiscard]] const float* data() const { return p_; }
+  [[nodiscard]] std::size_t size() const { return size_; }
+  [[nodiscard]] float* begin() { return p_; }
+  [[nodiscard]] float* end() { return p_ + size_; }
+
+ private:
+  float* p_ = nullptr;
+  std::size_t cap_ = 0, size_ = 0;
 };
 
 // Rows [r0, r0 + T) of an engine pass that belong to session s at positions pos0.. (batched verify; internal).

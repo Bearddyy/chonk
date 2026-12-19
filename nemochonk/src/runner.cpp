@@ -86,7 +86,7 @@ class State final : public ext::TextRunnerState {
       : session(&session), logits(vocab), adapter_(&adapter), slot_(&slot) {}
   Session* session;
   std::vector<float> logits;
-  std::vector<float> verify_logits;  // [Engine::kMaxVerify][vocab]
+  HostFloats verify_logits;  // [Engine::kMaxVerify][vocab], page-locked
   bool logits_ready{};
   // logits came from a screened head (Engine::Verify head_margin): rows below max + logits_margin are -inf.
   double logits_margin = std::numeric_limits<double>::quiet_NaN();
@@ -442,6 +442,14 @@ class Runner final : public ext::HipTextModelRunner {
   // Several requests' steps with one verify pass over all their rows (Engine::VerifyBatch): drafts are made per
   // request first, then the rows (at most Engine::kMaxBatchRows in all; drafts are trimmed to fit) run together.
   std::vector<ext::TextDecodeStep> DecodeBatch(std::span<const ext::TextRunnerDecode> decodes) const override {
+    // NEMOCHONK_BATCH_PROF=1: per batched step, ms in Begin (selection), drafts, verify, Finish (acceptance and
+    // commit) and outside (between calls), averaged over 64 steps.
+    static const bool bprof = [] { const char* v = std::getenv("NEMOCHONK_BATCH_PROF"); return v && *v == '1'; }();
+    static thread_local StepProf::Clock::time_point b_last{};
+    static thread_local double b_out = 0, b_begin = 0, b_draft = 0, b_verify = 0, b_finish = 0, b_seats = 0;
+    static thread_local int b_steps = 0;
+    const auto b0 = StepProf::Clock::now();
+    StepProf::Clock::time_point b1 = b0, b2 = b0, b3 = b0;
     std::vector<ext::TextDecodeStep> steps(decodes.size());
     std::vector<std::optional<Spec>> specs(decodes.size());
     for (std::size_t i = 0; i < decodes.size(); ++i) {
@@ -457,6 +465,7 @@ class Runner final : public ext::HipTextModelRunner {
         specs[i].reset();
       }
     }
+    b1 = b2 = b3 = StepProf::Clock::now();
     // Greedy MTP drafts of all the requests together (one MTP pass per draft step).
     std::vector<std::size_t> drafting;
     for (std::size_t i = 0; i < decodes.size(); ++i)
@@ -519,7 +528,7 @@ class Runner final : public ext::HipTextModelRunner {
         items.push_back({sp.s->session, std::span<const std::int32_t>(sp.cand.data(), sp.m + 1),
                          sp.s->verify_logits.data()});
       }
-      const auto p_v0 = StepProf::Clock::now();
+      const auto p_v0 = b2 = StepProf::Clock::now();
       std::exception_ptr failed;
       try {
         if (live.size() == 1) engine_->Verify(*items[0].s, items[0].tokens, items[0].logits, margin);
@@ -527,7 +536,7 @@ class Runner final : public ext::HipTextModelRunner {
       } catch (...) {
         failed = std::current_exception();
       }
-      const auto p_v1 = StepProf::Clock::now();
+      const auto p_v1 = b3 = StepProf::Clock::now();
       for (const auto i : live) {
         Spec& sp = *specs[i];
         if (failed) {
@@ -543,6 +552,20 @@ class Runner final : public ext::HipTextModelRunner {
           steps[i] = {};
           steps[i].failure = std::current_exception();
         }
+      }
+    }
+    if (bprof) {
+      const auto b4 = StepProf::Clock::now();
+      if (b_last != StepProf::Clock::time_point{}) b_out += StepProf::Ms(b_last, b0);
+      b_begin += StepProf::Ms(b0, b1), b_draft += StepProf::Ms(b1, b2), b_verify += StepProf::Ms(b2, b3);
+      b_finish += StepProf::Ms(b3, b4), b_seats += static_cast<double>(decodes.size());
+      b_last = b4;
+      if (++b_steps == 64) {
+        std::fprintf(stderr, "[batch_prof] seats %.1f | per step ms: outside %.2f begin %.2f draft %.2f verify %.2f "
+                     "finish %.2f\n", b_seats / b_steps, b_out / b_steps, b_begin / b_steps, b_draft / b_steps,
+                     b_verify / b_steps, b_finish / b_steps);
+        b_out = b_begin = b_draft = b_verify = b_finish = b_seats = 0;
+        b_steps = 0;
       }
     }
     for (auto& st : steps)

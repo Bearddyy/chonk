@@ -906,3 +906,7 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   to issue 44% of wave cycles; per 4 groups the Q8 loop has 64 WMMA vs ~725 other VALU (partial zeroing + scale
   fmaf + dequant), bf16 only ~106, yet bf16 runs no faster (20-28 TFLOPS): ~1.5 ds_load_b128 per WMMA suggests LDS
   bandwidth; a design with B fragments straight from global/registers is the next GEMM idea (untested).
+- Tried GdpRowsKernel prefetch 4 tokens ahead (was 1): logits identical, but 16K 4.26 ms/call (~1.2 us/token,
+  unchanged) and prefill within noise. The per-token cost is the dependent 32-fma dot chains (q per update, o)
+  with ~2 waves per SIMD, not memory latency. Shorter chains would change the fp32 summation order (decode and
+  verify kernels too): not bit-identical to earlier builds, so not done. Reverted.

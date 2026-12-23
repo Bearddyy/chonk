@@ -949,3 +949,27 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
 - llama-swap general-nemochonk-nano now `--sessions 6` (1M each) plus `-e HSA_COREDUMP_PATTERN=/dev/null`
   (backup config.yaml.bak.20261219-nemochonk6). Through llama-swap: load 94.9 GB used, host available 26.3 GB;
   1 seat 53.5 tok/s, 6 seats 112.5 aggregate (20-25 each), 0 errors.
+
+## Loom comparison (2026-12-23, user request)
+- Loom = ROCm hrx-loom 0.3.0 (PyPI wheel, bundled IREE runtime; venv at loom/.venv, gitignored). Package
+  loom-fun/NemoChonk-Nano-95B-A7B-Preview-loom fetched with `loom-fetch huggingface:...:chat-1m --output loom/pkg`
+  (57 GB: unsloth UD-Q4_K_XL = MXFP4 experts + Q8_0 rest, MTP Q8_0, mmproj BF16; hashes verified).
+- llama-swap entry `general-nemochonk-nano-loom` (host process, 127.0.0.1, preset chat-1m: 1M ctx, 4 rows, draft
+  depth 7, `--device=amdgpu://?completion_spin_ns=4294967295 --pool_backing=elastic`); backup
+  config.yaml.bak.20261223-loom. Loom's default reasoning when none is sent: high. Tool call through llama-swap ok.
+- ref/engine_ab.py (client-side streaming timing, unique run id per prompt, greedy, effort low; gufo dist 2b74b9c
+  --sessions 4 1M; GPU cooled before each engine). Raw: loom/ab_loom1.jsonl, loom/ab_gufo1.jsonl.
+
+| test | Loom | gufo (ours) | ratio |
+|---|---|---|---|
+| single, 4 coding asks, 512 tok | 73.7 / 84.3 / 83.0 / 85.8 | 51.8 / 58.0 / 63.9 / 55.9 | 1.42x |
+| prefill 16K | 2,660 | 1,554 | 1.71x |
+| prefill 65K | 2,561 | 1,490 | 1.72x |
+| prefill 128K | 2,429 | 1,400 | 1.74x |
+| decode after 16K / 65K / 128K | 72.8 / 77.2 / 76.9 | 53.6 / 57.3 / 51.6 | ~1.4x |
+| 4 concurrent greedy | 159.0 (39.7-42.4 each) | 109.0 (27-33) | 1.46x |
+| 4 concurrent sampled | 91.4 | 90.3 | 1.0x |
+- Same precision class (Loom's Q8_0 is unsloth's re-quantization of the checkpoint's 8-bit tensors; ours uses
+  the checkpoint values). Loom's claims reproduce here except 4-stream sampled (claimed 153, measured 91).
+- My earlier "dense GEMMs near peak (~30 TFLOPS)" was wrong: measured WMMA bf16 peak 54.6 TFLOPS (bench above);
+  Loom quotes 48 sustained. Ours run ~50% (dense) / ~30% (experts) of peak.

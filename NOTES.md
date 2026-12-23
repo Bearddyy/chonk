@@ -973,3 +973,15 @@ weight is read once for all of them (gufo DecodeBatch, plans kBatched 2..8; need
   the checkpoint values). Loom's claims reproduce here except 4-stream sampled (claimed 153, measured 91).
 - My earlier "dense GEMMs near peak (~30 TFLOPS)" was wrong: measured WMMA bf16 peak 54.6 TFLOPS (bench above);
   Loom quotes 48 sustained. Ours run ~50% (dense) / ~30% (experts) of peak.
+- pi: ~/.pi/agent/models.json gains general-nemochonk-nano-loom (backup models.json.bak.20261223-loom) with
+  `"reasoning": true` and thinkingLevelMap off->none, minimal/low/medium->low, high->high, max->max (xhigh hidden).
+  pi medium vs high: 769 vs 1214 thinking chars, both fine.
+- Loom effort handling (greedy linked-list prompt): low 356 tokens; medium = high (457, identical). So Hermes's
+  "medium" gets Loom high.
+- 6 rows: added preset chat-1m-r6 (rows 6) to loom/pkg/model.json (original kept as model.json.orig; the lock
+  covers assets only; a re-fetch would overwrite it). llama-swap entry now uses it (backup
+  config.yaml.bak.20261223-loom4). 6 concurrent, 512 tok: greedy 197.0 tok/s aggregate, sampled 98.0; no errors.
+- Loom memory is demand-committed (pool_backing=elastic): 1 GB after load, 54.4 GB after the first request,
+  +3.6 GB after one 132K prompt, +6.3 GB after three more (2.1 GB per 132K row, ~16 KB per held token incl.
+  retained prefix checkpoints). At that rate one full 1M row ~16 GB, so the seats together can hold roughly
+  3M tokens before the 112.6 GB GPU limit; 4-6 full 1M rows at once would not fit. Behaviour at the limit untested.
